@@ -96,11 +96,22 @@ pub fn gemma_chat_ids(tok: &tokenizers::Tokenizer, bos: Option<u32>, user: &str,
 /// A whole conversation in the same template: `messages` = (role "system" | "user" | "model", text), a system turn
 /// first if at all; thinking blocks of earlier answers are dropped, as the template does. Ends with an open model turn.
 pub fn gemma_chat_messages(tok: &tokenizers::Tokenizer, bos: Option<u32>, messages: &[(String, String)]) -> Result<Vec<u32>, String> {
+    gemma_chat_think(tok, bos, messages, false)
+}
+
+/// `gemma_chat_messages` with thinking: `<|think|>` at the top of the system turn (created if there is none).
+pub fn gemma_chat_think(tok: &tokenizers::Tokenizer, bos: Option<u32>, messages: &[(String, String)], think: bool) -> Result<Vec<u32>, String> {
     let mut text = String::new();
+    if think && messages.first().is_none_or(|m| m.0 != "system") {
+        text.push_str("<|turn>system\n<|think|>\n<turn|>\n");
+    }
     for (role, content) in messages {
         text.push_str("<|turn>");
         text.push_str(role);
         text.push('\n');
+        if think && role == "system" {
+            text.push_str("<|think|>\n");
+        }
         if role == "model" {
             let mut answer = String::new();
             for part in content.split("<channel|>") {

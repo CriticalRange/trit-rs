@@ -18,6 +18,7 @@ pub mod formats;
 pub mod gemma4;
 pub mod generate;
 pub mod gguf;
+pub mod grammar;
 pub mod had;
 pub mod head;
 pub mod json;

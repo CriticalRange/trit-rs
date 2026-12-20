@@ -280,6 +280,18 @@ pub fn generate(s: &mut Session, prompt: &[u32], n: usize, c: &SampleCfg, on_tok
 
 /// `generate` that ends early once `on_token` returns false (stop strings, a client that went away).
 pub fn generate_until(s: &mut Session, prompt: &[u32], n: usize, c: &SampleCfg, on_token: &mut dyn FnMut(u32) -> bool) -> (Vec<u32>, GenStats) {
+    generate_constrained(s, prompt, n, c, None, on_token)
+}
+
+/// `generate_until` with the output optionally kept inside a grammar.
+pub fn generate_constrained(
+    s: &mut Session,
+    prompt: &[u32],
+    n: usize,
+    c: &SampleCfg,
+    mut constraint: Option<&mut crate::grammar::Constraint>,
+    on_token: &mut dyn FnMut(u32) -> bool,
+) -> (Vec<u32>, GenStats) {
     assert!(!prompt.is_empty());
     let mut st = GenStats { prompt_tokens: prompt.len() - 1, ..Default::default() };
     st.prompt_s = prefill(s, prompt);
@@ -292,7 +304,13 @@ pub fn generate_until(s: &mut Session, prompt: &[u32], n: usize, c: &SampleCfg, 
     let t0 = Instant::now();
     for _ in 0..n {
         let lg = s.sync(&seq, 1);
-        let tok = pick(lg.last(), lg.argmax[0], &seq, c, &mut rng);
+        let tok = match constraint.as_ref().and_then(|k| k.mask(lg.last())) {
+            Some((masked, best)) => pick(&masked, best, &seq, c, &mut rng),
+            None => pick(lg.last(), lg.argmax[0], &seq, c, &mut rng),
+        };
+        if let Some(k) = constraint.as_mut() {
+            k.accept(tok);
+        }
         seq.push(tok);
         let more = on_token(tok);
         st.gen_tokens += 1;

@@ -4,6 +4,8 @@
 //!              [--backend auto|cuda|cpu] [--threads N] [--gpus 0] [--batch N] [--ctx N] [--max-tokens N]
 //!
 //! GET /health (no key), GET /v1/models, POST /v1/chat/completions (stream and non-stream).
+//! Thinking: `chat_template_kwargs: {"enable_thinking": true}`; the reasoning is returned in `reasoning_content`.
+//! Constrained output: `response_format` (json_object, json_schema), `guided_choice` (list of strings), `grammar` (GBNF).
 //! The model is loaded once; requests are queued and generated one at a time on the main thread, and the KV cache of
 //! the previous request is kept, so the shared prefix of a multi-turn conversation is not read again.
 //! Plain HTTP (no TLS). std only: one thread per connection for I/O.
@@ -14,11 +16,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use trit::generate::{default_mode, generate_until, SampleCfg};
+use trit::generate::{default_mode, generate_constrained, SampleCfg};
+use trit::grammar::{choice_gbnf, json_gbnf, Constraint, Grammar};
 use trit::json::Json;
 use trit::loader::{load_any, LinFmt};
 use trit::model::{Model, Session};
-use trit::tokenizer::{gemma_chat_messages, Detok, Stream};
+use trit::tokenizer::{gemma_chat_think, Detok, Stream};
 
 const MAX_HEAD: usize = 16 << 10;
 const MAX_BODY: usize = 4 << 20;
@@ -34,6 +37,8 @@ struct Job {
     max_tokens: Option<usize>,
     stop: Vec<String>,
     stream: bool,
+    think: bool,
+    grammar: Option<Grammar>,
 }
 
 struct Shared {
@@ -176,6 +181,36 @@ fn text_of(content: &Json) -> Result<String, String> {
     }
 }
 
+/// The grammar a request asks for, if any (at most one of the three ways).
+fn grammar_of(j: &Json) -> Result<Option<Grammar>, String> {
+    let given = |k: &str| j.get(k).filter(|v| !matches!(v, Json::Null));
+    let mut found = Vec::new();
+    if let Some(v) = given("grammar") {
+        let Json::Str(s) = v else { return Err("grammar must be a GBNF string".into()) };
+        found.push(s.clone());
+    }
+    if let Some(v) = given("guided_choice") {
+        let Json::Arr(a) = v else { return Err("guided_choice must be an array of strings".into()) };
+        let choices = a.iter().map(|c| if let Json::Str(s) = c { Ok(s.clone()) } else { Err("guided_choice must be an array of strings".to_string()) }).collect::<Result<Vec<_>, _>>()?;
+        found.push(choice_gbnf(&choices)?);
+    }
+    if let Some(f) = given("response_format") {
+        match f.get("type") {
+            Some(Json::Str(t)) if t == "text" => {}
+            Some(Json::Str(t)) if t == "json_object" => found.push(json_gbnf(None)?),
+            Some(Json::Str(t)) if t == "json_schema" => {
+                let schema = f.get("json_schema").and_then(|s| s.get("schema")).ok_or("response_format.json_schema.schema is missing")?;
+                found.push(json_gbnf(Some(schema))?);
+            }
+            _ => return Err("response_format.type must be text, json_object or json_schema".into()),
+        }
+    }
+    if found.len() > 1 {
+        return Err("use only one of grammar, guided_choice and response_format".into());
+    }
+    found.pop().map(|g| Grammar::parse(&g)).transpose()
+}
+
 fn chat_job(conn: TcpStream, body: &[u8]) -> Result<Job, (TcpStream, String)> {
     let parsed = (|| -> Result<_, String> {
         let j = parse_json(body)?;
@@ -223,10 +258,15 @@ fn chat_job(conn: TcpStream, body: &[u8]) -> Result<Job, (TcpStream, String)> {
             ..SampleCfg::default()
         };
         let stream = matches!(j.get("stream"), Some(Json::Bool(true)));
-        Ok((messages, sampling, max_tokens, stop.into_iter().filter(|s: &String| !s.is_empty()).collect(), stream))
+        let think = match j.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")).or_else(|| j.get("enable_thinking")) {
+            None | Some(Json::Null) => false,
+            Some(Json::Bool(b)) => *b,
+            _ => return Err("enable_thinking must be true or false".into()),
+        };
+        Ok((messages, sampling, max_tokens, stop.into_iter().filter(|s: &String| !s.is_empty()).collect(), stream, think, grammar_of(&j)?))
     })();
     match parsed {
-        Ok((messages, sampling, max_tokens, stop, stream)) => Ok(Job { conn, messages, sampling, max_tokens, stop, stream }),
+        Ok((messages, sampling, max_tokens, stop, stream, think, grammar)) => Ok(Job { conn, messages, sampling, max_tokens, stop, stream, think, grammar }),
         Err(e) => Err((conn, e)),
     }
 }
@@ -283,7 +323,7 @@ fn chunk(id: &str, created: u64, model: &str, delta: &str, finish: Option<&str>)
 impl Engine<'_> {
     fn run(&mut self, mut job: Job) {
         let m: &Model = self.session.m;
-        let ids = match gemma_chat_messages(&self.tokenizer, m.bos, &job.messages) {
+        let ids = match gemma_chat_think(&self.tokenizer, m.bos, &job.messages, job.think) {
             Ok(i) => i,
             Err(e) => return error(&mut job.conn, "400 Bad Request", &e),
         };
@@ -307,18 +347,61 @@ impl Engine<'_> {
         // where the KV cache must end up: allocated once when --ctx is set
         self.session.kv.reserve = self.session.kv.reserve.max(self.ctx.unwrap_or(ids.len() + n));
         let detok = Detok::for_model(m);
+        let channel = (self.tokenizer.token_to_id("<|channel>"), self.tokenizer.token_to_id("<channel|>"));
         let (mut utf8, mut text, mut sent, mut made, mut stopped, mut gone) = (Stream::default(), String::new(), 0usize, 0usize, false, false);
+        // the reasoning channel: `<|channel>thought\n ... <channel|>`; its name line is not part of the text
+        let (mut reasoning, mut inside, mut label) = (String::new(), false, false);
+        let eos: Vec<u32> = (0..m.cfg.vocab as u32).filter(|&t| m.cfg.is_eos(t)).collect();
+        let detok_ref = &detok;
+        let mut constraint = job.grammar.take().map(|g| {
+            let think = match channel {
+                (Some(o), Some(c)) if job.think => Some((o, c)),
+                _ => None,
+            };
+            Constraint::new(g, Box::new(move |t| detok_ref.bytes(t)), eos, think)
+        });
         let session = &mut self.session;
         let (model_id, conn, stop, stream) = (&self.model_id, &mut job.conn, &job.stop, job.stream);
+        let mut send = |field: &str, piece: &str| {
+            let delta = format!("{{\"{field}\":\"{}\"}}", esc(piece));
+            conn.write_all(chunk(&id, created, model_id, &delta, None).as_bytes()).and_then(|_| conn.flush()).is_err()
+        };
         let t = Instant::now();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            generate_until(session, &ids, n, &job.sampling, &mut |tok| {
+            generate_constrained(session, &ids, n, &job.sampling, constraint.as_mut(), &mut |tok| {
                 made += 1;
                 if m.cfg.is_eos(tok) {
                     stopped = true;
                     return false;
                 }
-                text.push_str(&utf8.push(detok.bytes(tok)));
+                if Some(tok) == channel.0 {
+                    (inside, label) = (true, true);
+                    return true;
+                }
+                if Some(tok) == channel.1 {
+                    (inside, label) = (false, false);
+                    return true;
+                }
+                let mut piece = utf8.push(detok.bytes(tok)).to_string();
+                if inside {
+                    if label {
+                        match piece.find('\n') {
+                            Some(at) => {
+                                piece.drain(..=at);
+                                label = false;
+                            }
+                            None => piece.clear(),
+                        }
+                    }
+                    if !piece.is_empty() {
+                        reasoning.push_str(&piece);
+                        if stream {
+                            gone = send("reasoning_content", &piece);
+                        }
+                    }
+                    return !gone;
+                }
+                text.push_str(&piece);
                 if let Some(at) = stop.iter().filter_map(|s| text[sent..].find(s.as_str())).min() {
                     text.truncate(sent + at);
                     stopped = true;
@@ -337,13 +420,13 @@ impl Engine<'_> {
                 }
                 let upto = text.len() - keep;
                 if stream && upto > sent {
-                    let delta = format!("{{\"content\":\"{}\"}}", esc(&text[sent..upto]));
-                    gone = conn.write_all(chunk(&id, created, model_id, &delta, None).as_bytes()).and_then(|_| conn.flush()).is_err();
+                    gone = send("content", &text[sent..upto]);
                 }
                 sent = upto;
                 !stopped && !gone
             })
         }));
+        drop(send);
         let (_, stats) = match outcome {
             Ok(r) => r,
             Err(p) => {
@@ -370,8 +453,9 @@ impl Engine<'_> {
             tail.push_str("data: [DONE]\n\n");
             job.conn.write_all(tail.as_bytes()).ok();
         } else {
+            let thought = if reasoning.is_empty() { String::new() } else { format!(",\"reasoning_content\":\"{}\"", esc(&reasoning)) };
             let body = format!(
-                "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{made},\"total_tokens\":{}}}}}",
+                "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{thought}}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{made},\"total_tokens\":{}}}}}",
                 esc(&self.model_id),
                 esc(&text),
                 ids.len(),

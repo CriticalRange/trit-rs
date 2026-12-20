@@ -254,7 +254,11 @@ __device__ __forceinline__ void cp_wait() {  // at most N of the latest groups s
 }
 __device__ __forceinline__ u32 pack_h2(float lo, float hi) {
     u32 r;
+#if __CUDA_ARCH__ >= 800
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+#else
+    r = (u32)f2h(lo) | ((u32)f2h(hi) << 16);  // cvt.rn.f16x2.f32 needs sm_80
+#endif
     return r;
 }
 __device__ __forceinline__ void mma_f16(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {

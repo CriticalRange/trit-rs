@@ -206,10 +206,17 @@ impl Cuda {
         let stream = ctx.new_stream().map_err(e)?;
         let name = ctx.name().map_err(e)?;
         use cudarc::driver::sys::CUdevice_attribute as A;
-        let cc = (
+        let mut cc = (
             ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).map_err(e)?,
             ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).map_err(e)?,
         );
+        // for testing the code paths of older cards on a newer one: TRIT_CUDA_CC=7.5 (lower than the real card only)
+        if let Some((a, b)) = std::env::var("TRIT_CUDA_CC").ok().and_then(|v| v.split_once('.').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))) {
+            if (a, b) < cc {
+                eprintln!("[cuda] TRIT_CUDA_CC: using the code paths of compute capability {a}.{b}");
+                cc = (a, b);
+            }
+        }
         let sms = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).map_err(e)?;
         if cc.0 < 6 || (cc.0 == 6 && cc.1 < 1) {
             return Err(format!("compute capability {}.{} < 6.1 (no dp4a)", cc.0, cc.1));
@@ -218,12 +225,24 @@ impl Cuda {
         let h12: Vec<String> = h.iter().flatten().map(|v| v.to_string()).collect();
         let src = SRC.replace("__constant__ signed char H12[144];", &format!("__constant__ signed char H12[144] = {{{}}};", h12.join(",")))
             .replace("-INFINITY", "__int_as_float(0xff800000)");
-        let arch: &'static str = Box::leak(format!("compute_{}{}", cc.0, cc.1).into_boxed_str());
-        let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch), options: vec!["-default-device".into(), "-std=c++14".into()], ..Default::default() };
-        let ptx = std::panic::catch_unwind(|| cudarc::nvrtc::compile_ptx_with_opts(&src, opts))
-            .map_err(|_| "NVRTC not loadable: pip install nvidia-cuda-nvrtc-cu12 or set TRIT_NVRTC_DIR".to_string())?
-            .map_err(|er| format!("NVRTC: {er:?}"))?;
-        let module = ctx.load_module(ptx).map_err(e)?;
+        let compile = |target: u32| {
+            let arch: &'static str = Box::leak(format!("compute_{target}").into_boxed_str());
+            let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch), options: vec!["-default-device".into(), "-std=c++14".into()], ..Default::default() };
+            std::panic::catch_unwind(|| cudarc::nvrtc::compile_ptx_with_opts(&src, opts))
+        };
+        let target = (cc.0 * 10 + cc.1) as u32;
+        let not_loadable = |_| "NVRTC not loadable: run setup.bat, or set TRIT_NVRTC_DIR".to_string();
+        // a card newer than the installed NVRTC knows: PTX for an older one also runs on it
+        let ptx = match compile(target).map_err(not_loadable)? {
+            Ok(p) => p,
+            Err(first) => match [120u32, 90, 89].iter().filter(|&&t| t < target).find_map(|&t| compile(t).ok()?.ok()) {
+                Some(p) => p,
+                None => return Err(format!("NVRTC (compute capability {}.{}): {first:?}", cc.0, cc.1)),
+            },
+        };
+        let module = ctx.load_module(ptx).map_err(|er| {
+            format!("the GPU kernels do not load on compute capability {}.{}: {er:?}. Please report this with your GPU model and driver version", cc.0, cc.1)
+        })?;
         let f = |n: &str| module.load_function(n).map_err(|er| format!("{n}: {er:?}"));
         let k = Kernels {
             quant_act: f("quant_act")?,

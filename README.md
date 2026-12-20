@@ -2,6 +2,13 @@
 
 A small engine (Rust + CUDA) that runs **Gemma 4 E2B** from a single `.trit` file. It fits comfortably on a 4 GB laptop GPU.
 
+## Which graphics cards work
+
+NVIDIA cards from the **GTX 10-series onward** (GTX 16xx, RTX 20xx, 30xx, 40xx, 50xx). The program picks its GPU code
+for your card automatically. It has only been tested on an RTX 3050; the code paths used by older cards were checked by
+forcing them on that card, and a GTX 1650 user reported that the underlying fix works. If the GPU cannot be used, a
+`WARNING` with the reason is printed and it runs on the CPU, many times slower. `--backend cuda` makes it stop instead.
+
 ## Quick start (Windows)
 
 You need: Windows 10/11 (64-bit), an NVIDIA GPU with a recent driver (without one it runs on the CPU, much slower),
@@ -81,6 +88,26 @@ OpenAI-compatible: `http://127.0.0.1:8080/v1/chat/completions` (with or without 
 curl.exe http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer choose-your-own-secret" -H "Content-Type: application/json" -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'
 ```
 
+### Thinking
+
+Add `"chat_template_kwargs": {"enable_thinking": true}`. The reasoning comes back in `reasoning_content` (also when
+streaming) and the answer in `content`. Thinking uses many tokens: allow a generous `max_tokens`.
+
+### Constrained output
+
+Use one of these; the reply is then forced to fit (with thinking on, only the answer is constrained):
+
+| Request field | Reply |
+|---|---|
+| `"guided_choice": ["yes", "no"]` | exactly one of the strings |
+| `"response_format": {"type": "json_object"}` | a JSON object |
+| `"response_format": {"type": "json_schema", "json_schema": {"schema": {...}}}` | JSON matching the schema |
+| `"grammar": "root ::= ..."` | text matching a GBNF grammar |
+
+The schema support covers `type`, `properties` (every listed property is written), `items`, `enum`, `const`, `anyOf`
+and `oneOf`; `$ref`, `pattern` and `allOf` are refused. A grammar makes the format right, not the content: name the
+options in your question too. A reply cut off by `max_tokens` can be incomplete JSON.
+
 It only listens on your own computer unless you add `-listen 0.0.0.0`. It uses plain HTTP, so on a network the key and
 text are not encrypted. Text containing `<|turn>` is read as a chat control marker: remove it from untrusted input.
 One request is answered at a time; no tools or images.
@@ -89,6 +116,10 @@ One request is answered at a time; no tools or images.
 
 - **It says it runs on `cpu`:** update the NVIDIA driver, delete the `nvrtc` folder and run `setup.bat` again.
 - **"No model file found":** the `.trit` file must be in the `models` folder (or drag it onto `chat.bat`).
+
+## License
+
+The code is released under the [MIT license](LICENSE). Model files have their own license (Gemma 4: Apache 2.0).
 
 ## Credits
 

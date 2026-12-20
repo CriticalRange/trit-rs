@@ -168,10 +168,12 @@ extern "C" __global__ void g2_matvec_r4(const uint4* codes, const u16* sc, int r
 // and decodes it in registers: (w >> 2m) & 0x03030303 = codes of weights 16t+4j+m (j = byte).
 // k-step 0 uses m = 0,1, step 1 m = 2,3; the B fragment for token gid is the matching uint4 of the P16 activation.
 __device__ __forceinline__ void mma_s8(int* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+#if __CUDA_ARCH__ >= 800  // sm_80 instruction; the kernels using it are never launched on older cards
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 // MT m-tiles of 16 rows per block share the B fragments and activation meta (float4 = {s,s*sumq} of tokens 2t,2t+1).

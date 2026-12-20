@@ -205,8 +205,13 @@ pub fn make_backend_for(which: &str, threads: usize, m: &trit::model::Model) -> 
             if crate::cuda::available() {
                 match crate::cuda_engine::CudaEngine::with_threads(threads) {
                     Ok(e) => return Ok(Box::new(e)),
-                    Err(e) => eprintln!("[backend] CUDA unavailable ({e}); wgpu has no gemma4 path: using the CPU"),
+                    Err(e) => eprintln!(
+                        "\n!!! WARNING: the NVIDIA GPU is NOT being used, running on the CPU (many times slower) !!!\n!!! reason: {e}\n"
+                    ),
                 }
+            }
+            if !crate::cuda::available() {
+                eprintln!("[backend] no NVIDIA GPU found: running on the CPU (many times slower)");
             }
             return Ok(Box::new(trit::cpu::CpuBackend::new(threads)));
         }
