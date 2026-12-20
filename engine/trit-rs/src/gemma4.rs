@@ -909,7 +909,7 @@ pub fn forward<B: Backend + ?Sized>(be: &B, m: &Model, kv: &mut KvCache, tokens:
     kv.len = pos0 + n;
     let nl = n - from;
     if nl == 0 {
-        return Logits { vocab: g.vocab, data: Vec::new(), argmax: Vec::new() };
+        return Logits { vocab: g.vocab, data: Vec::new(), argmax: Vec::new(), hidden: Vec::new() };
     }
     let mut hf = vec![0f32; nl * d];
     rms_rows(&x[from * d..], &m.output_norm, eps, &mut hf, d);
@@ -923,5 +923,5 @@ pub fn forward<B: Backend + ?Sized>(be: &B, m: &Model, kv: &mut KvCache, tokens:
         None => be.head(&m.head, &hp, nl, mode, &mut data),
     };
     g.softcap_logits(&mut data);
-    Logits { vocab: g.vocab, data, argmax }
+    Logits { vocab: g.vocab, data, argmax, hidden: Vec::new() }
 }

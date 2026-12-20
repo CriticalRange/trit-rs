@@ -1,7 +1,32 @@
+# build output and downloaded or generated data: only source goes in the repository
 /build/
 /nvrtc/
-/models/
-*.trit
-/converter/downloads/
+/release/
 __pycache__/
 *.data.tmp
+*.pyc
+.venv/
+
+# models, calibration data, experiment results (tens of GB)
+/models/
+/runs/
+/calib/
+/converter/downloads/
+*.trit
+*.gguf
+*.safetensors
+*.npy
+*.npz
+
+# datasets and test assets (recreated by the scripts that use them)
+/data/wikitext-2-raw/
+/data/*.zip
+/tests/assets/
+/engine/trit-rs/testdata/
+
+# third-party trees used for comparison (llama.cpp binaries, BitNet)
+/tools/llama/
+/tools/BitNet/
+/engine/*/.cargo/
+/data/eg2/*.wav
+/colab/*/backups/

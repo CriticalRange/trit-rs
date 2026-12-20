@@ -27,6 +27,10 @@ path = "src/bin/trit_run.rs"
 name = "trit-eval"
 path = "src/bin/trit_eval.rs"
 
+[[bin]]
+name = "eg2"
+path = "src/bin/eg2.rs"
+
 [dependencies]
 # HF tokenizer.json (gemma4 files embed it); pure-Rust regex backend, no C/C++ build (onig / esaxx off).
 # (Build artifacts go to a short target-dir, see .cargo/config.toml, so crates with build scripts link fine.)

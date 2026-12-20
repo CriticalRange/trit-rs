@@ -93,6 +93,218 @@ QATMV(qat_mv2, 2)
 QATMV(qat_mv4, 4)
 QATMV(qat_mv8, 8)
 
+// candidate decode kernels (same arguments and results as qat_mv; grid rows / 32): U consecutive 64-weight groups per lane
+// per step, all their weight loads issued before any is used, so more bytes are in flight per thread
+#ifndef MVX_U
+#define MVX_U 2
+#endif
+template <int B, int U>
+__device__ __forceinline__ void qat_mvx(const uint4* __restrict__ w, const float* __restrict__ sc, int rows, int cols,
+                                        const uint4* __restrict__ xq, float s_in, float s_out, float* __restrict__ y) {
+    const int R = 4;
+    const int wpg = B / 2;  // uint4 words per 64 weights
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int r0 = warp * R;
+    if (r0 >= rows) return;
+    int ng = cols >> 6;
+    int acc[R] = {0, 0, 0, 0};
+    int sum = 0;
+    for (int g0 = lane * U; g0 < ng; g0 += 32 * U) {
+        uint4 x[U][4];
+        uint4 wv[U][R][B == 2 ? 1 : (B == 4 ? 2 : 4)];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const int g = min(g0 + u, ng - 1);
+#pragma unroll
+            for (int k = 0; k < 4; k++) x[u][k] = __ldg(xq + g * 4 + k);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const uint4* wr = w + ((size_t)min(r0 + r, rows - 1) * ng + g) * wpg;
+#pragma unroll
+                for (int k = 0; k < (B == 2 ? 1 : (B == 4 ? 2 : 4)); k++) wv[u][r][k] = __ldg(wr + k);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            if (g0 + u >= ng) break;
+            if (B != 8) {
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    sum = dp4a(0x01010101u, x[u][k].x, sum);
+                    sum = dp4a(0x01010101u, x[u][k].y, sum);
+                    sum = dp4a(0x01010101u, x[u][k].z, sum);
+                    sum = dp4a(0x01010101u, x[u][k].w, sum);
+                }
+            }
+            const int* xi = (const int*)x[u];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                int S = acc[r];
+                if (B == 2) {
+                    uint4 v = wv[u][r][0];
+                    S = dot16(v.x, x[u][0], S);
+                    S = dot16(v.y, x[u][1], S);
+                    S = dot16(v.z, x[u][2], S);
+                    S = dot16(v.w, x[u][3], S);
+                } else if (B == 4) {
+                    uint4 v0 = wv[u][r][0], v1 = wv[u][r][1];
+                    u32 v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                    for (int k = 0; k < 8; k++) {
+                        S = dp4a(v[k] & M4, (u32)xi[2 * k], S);
+                        S = dp4a((v[k] >> 4) & M4, (u32)xi[2 * k + 1], S);
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        uint4 v = wv[u][r][k];
+                        S = dp4a(v.x, x[u][k].x, S);
+                        S = dp4a(v.y, x[u][k].y, S);
+                        S = dp4a(v.z, x[u][k].z, S);
+                        S = dp4a(v.w, x[u][k].w, S);
+                    }
+                }
+                acc[r] = S;
+            }
+        }
+    }
+    const int z = B == 2 ? 2 : (B == 4 ? 8 : 0);
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        int S = warp_sum_i(acc[r] - z * sum);
+        if (lane == 0 && r0 + r < rows) {
+            float v = s_in * sc[r0 + r] * (float)S;
+            if (s_out != 0.f) v = fminf(fmaxf(rintf(v / s_out), -128.f), 127.f) * s_out;
+            y[r0 + r] = v;
+        }
+    }
+}
+#define QATMVX(name, B)                                                                                             \
+    extern "C" __global__ void name(const uint4* w, const float* sc, int rows, int cols, const uint4* xq,          \
+                                    float s_in, float s_out, float* y) {                                           \
+        qat_mvx<B, MVX_U>(w, sc, rows, cols, xq, s_in, s_out, y);                                                  \
+    }
+QATMVX(qat_mvx2, 2)
+QATMVX(qat_mvx4, 4)
+QATMVX(qat_mvx8, 8)
+
+// 2 to 8 tokens (a speculative verification batch): the structure of qat_mvx (a warp = 4 rows, lane = 64-weight groups, U
+// groups per step) with T tokens per weight read. Sums are exact integers, so every token's result equals qat_mv's
+// bit for bit. y is ntok x rows. grid rows / 32, 256 threads.
+template <int B, int T, int U>
+__device__ __forceinline__ void qat_mvn(const uint4* __restrict__ w, const float* __restrict__ sc, int rows, int cols,
+                                        const uint4* __restrict__ xq, float s_in, float s_out, int ntok,
+                                        float* __restrict__ y) {
+    const int R = 4;
+    const int WP = B == 2 ? 1 : (B == 4 ? 2 : 4);
+    const int wpg = B / 2;
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int r0 = warp * R;
+    if (r0 >= rows) return;
+    int ng = cols >> 6;
+    const int xs = cols >> 4;  // uint4 per token
+    int acc[R][T];
+    int sum[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        sum[t] = 0;
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[r][t] = 0;
+    }
+    for (int g0 = lane * U; g0 < ng; g0 += 32 * U) {
+        uint4 wv[U][R][WP];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const int g = min(g0 + u, ng - 1);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const uint4* wr = w + ((size_t)min(r0 + r, rows - 1) * ng + g) * wpg;
+#pragma unroll
+                for (int k = 0; k < WP; k++) wv[u][r][k] = __ldg(wr + k);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            if (g0 + u >= ng) break;
+            const int g = g0 + u;
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                if (t >= ntok) break;
+                uint4 x[4];
+#pragma unroll
+                for (int k = 0; k < 4; k++) x[k] = __ldg(xq + (size_t)t * xs + g * 4 + k);
+                if (B != 8) {
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        sum[t] = dp4a(0x01010101u, x[k].x, sum[t]);
+                        sum[t] = dp4a(0x01010101u, x[k].y, sum[t]);
+                        sum[t] = dp4a(0x01010101u, x[k].z, sum[t]);
+                        sum[t] = dp4a(0x01010101u, x[k].w, sum[t]);
+                    }
+                }
+                const int* xi = (const int*)x;
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    int S = acc[r][t];
+                    if (B == 2) {
+                        uint4 v = wv[u][r][0];
+                        S = dot16(v.x, x[0], S);
+                        S = dot16(v.y, x[1], S);
+                        S = dot16(v.z, x[2], S);
+                        S = dot16(v.w, x[3], S);
+                    } else if (B == 4) {
+                        uint4 v0 = wv[u][r][0], v1 = wv[u][r][1];
+                        u32 v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                        for (int k = 0; k < 8; k++) {
+                            S = dp4a(v[k] & M4, (u32)xi[2 * k], S);
+                            S = dp4a((v[k] >> 4) & M4, (u32)xi[2 * k + 1], S);
+                        }
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            uint4 v = wv[u][r][k];
+                            S = dp4a(v.x, x[k].x, S);
+                            S = dp4a(v.y, x[k].y, S);
+                            S = dp4a(v.z, x[k].z, S);
+                            S = dp4a(v.w, x[k].w, S);
+                        }
+                    }
+                    acc[r][t] = S;
+                }
+            }
+        }
+    }
+    const int z = B == 2 ? 2 : (B == 4 ? 8 : 0);
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        if (t >= ntok) break;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            int S = warp_sum_i(acc[r][t] - z * sum[t]);
+            if (lane == 0 && r0 + r < rows) {
+                float v = s_in * sc[r0 + r] * (float)S;
+                if (s_out != 0.f) v = fminf(fmaxf(rintf(v / s_out), -128.f), 127.f) * s_out;
+                y[(size_t)t * rows + r0 + r] = v;
+            }
+        }
+    }
+}
+#define QATMVN(name, B, T, U)                                                                                       \
+    extern "C" __global__ void name(const uint4* w, const float* sc, int rows, int cols, const uint4* xq,          \
+                                    float s_in, float s_out, int ntok, float* y) {                                 \
+        qat_mvn<B, T, U>(w, sc, rows, cols, xq, s_in, s_out, ntok, y);                                             \
+    }
+#define QATMVN_T(B, U) QATMVN(qat_mvn##B##_2_##U, B, 2, U) QATMVN(qat_mvn##B##_4_##U, B, 4, U) QATMVN(qat_mvn##B##_8_##U, B, 8, U)
+QATMVN_T(2, 1)
+QATMVN_T(2, 2)
+QATMVN_T(4, 1)
+QATMVN_T(4, 2)
+QATMVN_T(8, 1)
+QATMVN_T(8, 2)
+
 // Prompt path without Tensor Cores (dp4a, sm_61+): qat_mv for T tokens per block, each weight word read once for all
 // of them (same activation layout and integers as qat_mv, so equal to it bit for bit). grid (rows / 32, ntok / T).
 template <int B, int T>

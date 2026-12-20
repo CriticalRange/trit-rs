@@ -71,9 +71,11 @@ __device__ __forceinline__ u16 f2h(float f) {
     asm("{ .reg .f16 t; cvt.rn.f16.f32 t, %1; mov.b16 %0, t; }" : "=h"(h) : "f"(f));
     return h;
 }
-extern "C" __global__ void g4_head_norm(const float* __restrict__ y, int ystride, int yoff, void* __restrict__ dst,
-                                        int dstride, int hd, const float* __restrict__ w, float eps,
-                                        const float* __restrict__ cs, const float* __restrict__ sn, int h16) {
+// prow = first row of dst written (the cache position when the keys / values go straight into the cache)
+__device__ __forceinline__ void head_norm_rows(const float* __restrict__ y, int ystride, int yoff, void* __restrict__ dst,
+                                               int dstride, int hd, const float* __restrict__ w, float eps,
+                                               const float* __restrict__ cs, const float* __restrict__ sn, int h16,
+                                               size_t prow) {
     __shared__ float v[1024];
     __shared__ float red[32];
     int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x;
@@ -95,9 +97,21 @@ extern "C" __global__ void g4_head_norm(const float* __restrict__ y, int ystride
             o = v[i] * cs[t * half + i - half] + v[i - half] * sn[t * half + i - half];
     }
     if (h16)
-        ((u16*)dst)[(size_t)t * dstride + hh * hd + i] = f2h(o);
+        ((u16*)dst)[(prow + t) * dstride + hh * hd + i] = f2h(o);
     else
-        ((float*)dst)[(size_t)t * dstride + hh * hd + i] = o;
+        ((float*)dst)[(prow + t) * dstride + hh * hd + i] = o;
+}
+extern "C" __global__ void g4_head_norm(const float* __restrict__ y, int ystride, int yoff, void* __restrict__ dst,
+                                        int dstride, int hd, const float* __restrict__ w, float eps,
+                                        const float* __restrict__ cs, const float* __restrict__ sn, int h16) {
+    head_norm_rows(y, ystride, yoff, dst, dstride, hd, w, eps, cs, sn, h16, 0);
+}
+// the same, writing at row pos[psel] of dst: the position comes from device memory (CUDA graph replay)
+extern "C" __global__ void g4_head_norm_pos(const float* __restrict__ y, int ystride, int yoff, void* __restrict__ dst,
+                                            int dstride, int hd, const float* __restrict__ w, float eps,
+                                            const float* __restrict__ cs, const float* __restrict__ sn, int h16,
+                                            const int* __restrict__ pos, int psel) {
+    head_norm_rows(y, ystride, yoff, dst, dstride, hd, w, eps, cs, sn, h16, (size_t)pos[psel]);
 }
 // KV cache element loads: f32 (Qwen engine) or fp16 (gemma4 engine)
 __device__ __forceinline__ float4 ld_kv4(const float* p) { return __ldg((const float4*)p); }
@@ -469,6 +483,11 @@ __device__ __forceinline__ void ldsm_x4(u32& r0, u32& r1, u32& r2, u32& r3, u32 
                  : "memory");
 #endif
 }
+__device__ __forceinline__ void ldsm_x2(u32& r0, u32& r1, u32 addr) {
+#if __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(addr) : "memory");
+#endif
+}
 // P2 = 1: keys and values in two buffers, so the next tile's keys load during this tile's softmax and PV, and its
 // values during the next scores (needs about twice the shared memory)
 template <int D, int MT, int P2>
@@ -495,7 +514,8 @@ __device__ __forceinline__ void fattn(const float* __restrict__ q, const u16* __
     const int G = nh / nkv, kvh = blockIdx.x % nkv, tile = tile0 + blockIdx.x / nkv;
     const int kvd = nkv * D, rows_all = ntok * G, gr0 = tile * R;
     const int t_first = gr0 / G, t_last = min(ntok - 1, (gr0 + R - 1) / G);
-    const int hi = qpos0 + t_last + 1;
+    const bool full = qpos0 < 0;
+    const int hi = full ? ntok : qpos0 + t_last + 1;
     const int lo = window > 0 ? max(0, qpos0 + t_first + 1 - window) : 0;
     const int cs = (c0 + blockIdx.y) * FA_KC;
     const int kb0 = max(cs, lo & ~(BK - 1)), ke = min(cs + FA_KC, hi);
@@ -539,7 +559,7 @@ __device__ __forceinline__ void fattn(const float* __restrict__ q, const u16* __
 #pragma unroll
     for (int i = 0; i < NP; i++) {
         int g = gr0 + warp * 4 + i * RPP + sub;
-        qp[i] = g < rows_all ? qpos0 + g / G : -1;
+        qp[i] = g < rows_all ? (full ? ntok - 1 : qpos0 + g / G) : -1;
         rlo[i] = window > 0 ? qp[i] + 1 - window : 0;
         m[i] = NEG_INF;
         l[i] = 0.f;
@@ -562,13 +582,21 @@ __device__ __forceinline__ void fattn(const float* __restrict__ q, const u16* __
             const u32 ka = smem_addr(kbuf + (lane & 7) * KVS + ds * DC + (lane >> 3) * 8);
 #pragma unroll
             for (int n = 0; n < NN; n++)
+            {
+                if (KS == 1) {
+                    u32 b0, b1;
+                    ldsm_x2(b0, b1, ka + n * 8 * KVS * 2);
+                    mma_f16(s[n], qa[0][0], qa[0][1], qa[0][2], qa[0][3], b0, b1);
+                } else {
 #pragma unroll
-                for (int k = 0; k < KS; k += 2) {
-                    u32 b0, b1, b2, b3;
-                    ldsm_x4(b0, b1, b2, b3, ka + (n * 8 * KVS + k * 16) * 2);
-                    mma_f16(s[n], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b0, b1);
-                    mma_f16(s[n], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b2, b3);
+                    for (int k = 0; k < KS; k += 2) {
+                        u32 b0, b1, b2, b3;
+                        ldsm_x4(b0, b1, b2, b3, ka + (n * 8 * KVS + k * 16) * 2);
+                        mma_f16(s[n], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b0, b1);
+                        mma_f16(s[n], qa[(k + 1) % KS][0], qa[(k + 1) % KS][1], qa[(k + 1) % KS][2], qa[(k + 1) % KS][3], b2, b3);
+                    }
                 }
+            }
         }
         {
             float* w0 = sp + (ds * R + mt * 16 + gid) * SPS + 2 * t4;
@@ -671,6 +699,7 @@ __device__ __forceinline__ void fattn(const float* __restrict__ q, const u16* __
         int ntok, int tile0, int c0, int direct, float* out, float* po, float2* pml) {                             \
         fattn<D, MT, P2>(q, kc, vc, nh, nkv, qpos0, window, scale, ntok, tile0, c0, direct, out, po, pml);         \
     }
+FATTN(g4_fattn64_2p, 64, 2, 1)
 FATTN(g4_fattn128_1, 128, 1, 0)
 FATTN(g4_fattn256_1, 256, 1, 0)
 FATTN(g4_fattn512_1, 512, 1, 0)
@@ -683,6 +712,31 @@ FATTN(g4_fattn512_1p, 512, 1, 1)
 FATTN(g4_fattn128_2p, 128, 2, 1)
 FATTN(g4_fattn256_2p, 256, 2, 1)
 FATTN(g4_fattn512_2p, 512, 2, 1)
+// Decode (one query row) with the position in device memory, so that a CUDA graph can be replayed token after token:
+// the same kernel and arithmetic as the split launch of g4_fattn, but the chunk range is worked out here from
+// pos[psel] and the grid has room for the most chunks any position can need (blocks past the range end at once).
+__device__ __forceinline__ void fa_range(int qpos, int window, int ntok, int* c0, int* nch) {
+    // rows qpos .. qpos + ntok - 1: from the first row's window start to the last row's position
+    const int lo = window > 0 ? max(0, qpos + 1 - window) : 0;
+    *c0 = (lo & ~(FA_BK - 1)) / FA_KC;
+    *nch = (qpos + ntok - 1) / FA_KC + 1 - *c0;
+}
+#define FATTN_DEV(name, D, P2)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(128) name(                                                         \
+        const float* q, const u16* kc, const u16* vc, int nh, int nkv, const int* pos, int psel, int window,        \
+        float scale, int ntok, float* po, float2* pml) {                                                            \
+        const int qpos0 = pos[psel];                                                                                \
+        int c0, nch;                                                                                                \
+        fa_range(qpos0, window, ntok, &c0, &nch);                                                                   \
+        if ((int)blockIdx.y >= nch) return;                                                                         \
+        fattn<D, 1, P2>(q, kc, vc, nh, nkv, qpos0, window, scale, ntok, 0, c0, 0, nullptr, po, pml);                \
+    }
+FATTN_DEV(g4_fattn128_dev, 128, 0)
+FATTN_DEV(g4_fattn256_dev, 256, 0)
+FATTN_DEV(g4_fattn512_dev, 512, 0)
+FATTN_DEV(g4_fattn128_devp, 128, 1)
+FATTN_DEV(g4_fattn256_devp, 256, 1)
+FATTN_DEV(g4_fattn512_devp, 512, 1)
 // merge the chunk partials of g4_fattn, chunk order. grid nkv * Rg (row r of the launch = query row gr0 + r),
 // 128 threads, dynamic shared memory nch floats.
 extern "C" __global__ void g4_fattn_comb(const float* __restrict__ po, const float2* __restrict__ pml, int nch,
@@ -701,6 +755,33 @@ extern "C" __global__ void g4_fattn_comb(const float* __restrict__ po, const flo
     }
     __syncthreads();
     float* dst = out + ((size_t)(g / G) * nh + kvh * G + g % G) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.f;
+        for (int c = 0; c < nch; c++)
+            if (wsh[c] != 0.f) acc += wsh[c] * po[(((size_t)c * nkv + kvh) * Rg + r) * D + d];
+        dst[d] = acc / L;
+    }
+}
+// g4_fattn_comb for one query row, chunk range from device memory (see FATTN_DEV); dynamic shared memory: the most chunks
+extern "C" __global__ void g4_fattn_comb_dev(const float* __restrict__ po, const float2* __restrict__ pml,
+                                             const int* __restrict__ pos, int psel, int window, int ntok, int nkv, int nh,
+                                             int D, int Rg, float* __restrict__ out) {
+    extern __shared__ float wsh[];
+    const int kvh = blockIdx.x % nkv, r = blockIdx.x / nkv, G = nh / nkv;
+    if (r >= ntok * G) return;
+    int c0, nch;
+    fa_range(pos[psel], window, ntok, &c0, &nch);
+    float M = NEG_INF;
+    for (int c = 0; c < nch; c++) M = fmaxf(M, pml[((size_t)c * nkv + kvh) * Rg + r].x);
+    float L = 0.f;
+    for (int c = 0; c < nch; c++) {
+        float2 ml = pml[((size_t)c * nkv + kvh) * Rg + r];
+        float w = ml.x == NEG_INF ? 0.f : exp2f(ml.x - M);
+        L += w * ml.y;
+        if (threadIdx.x == 0) wsh[c] = w;
+    }
+    __syncthreads();
+    float* dst = out + ((size_t)(r / G) * nh + kvh * G + r % G) * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float acc = 0.f;
         for (int c = 0; c < nch; c++)
@@ -798,4 +879,223 @@ extern "C" __global__ void g4_ple_finish(const float* __restrict__ ctx, float* _
 extern "C" __global__ void g4_softcap(float* __restrict__ l, int n, float cap) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) l[i] = cap * tanhf(l[i] * (1.f / cap));
+}
+// GQA attention over any key span (bidirectional, causal, windowed, packed sequences): query row t attends to key
+// rows lo[t] .. hi[t]. A warp is one (row, head): lane l owns ND consecutive dims and walks the keys once with a
+// running softmax (rescaled when the maximum grows). out / q: (n, nh * hd), k / v: (n, nkv * hd).
+// grid ceil(n * nh / 8), 256 threads; hd = 32 * ND.
+template <int ND>
+__device__ __forceinline__ void span_warp(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+                                          const int* __restrict__ lo, const int* __restrict__ hi, int rows, int nh, int nkv,
+                                          float scale, float* __restrict__ out) {
+    const int lane = threadIdx.x & 31, id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (id >= rows * nh) return;
+    const int t = id / nh, h = id % nh, hd = 32 * ND;
+    const size_t qo = (size_t)id * hd + lane * ND, kvd = (size_t)nkv * hd, base = (size_t)(h / (nh / nkv)) * hd + lane * ND;
+    float qv[ND], acc[ND];
+#pragma unroll
+    for (int z = 0; z < ND; z++) { qv[z] = q[qo + z] * scale; acc[z] = 0.f; }
+    float mx = -1e30f, sum = 0.f;
+    for (int j = lo[t]; j < hi[t]; j++) {
+        const float2* kp = (const float2*)(k + j * kvd + base);
+        float a = 0.f;
+#pragma unroll
+        for (int z = 0; z < ND; z += 2) { float2 x = __ldg(kp + z / 2); a += qv[z] * x.x + qv[z + 1] * x.y; }
+        a = warp_sum(a);
+        if (a > mx) {
+            float f = expf(mx - a);
+            sum *= f;
+#pragma unroll
+            for (int z = 0; z < ND; z++) acc[z] *= f;
+            mx = a;
+        }
+        float w = expf(a - mx);
+        sum += w;
+        const float2* vp = (const float2*)(v + j * kvd + base);
+#pragma unroll
+        for (int z = 0; z < ND; z += 2) { float2 x = __ldg(vp + z / 2); acc[z] += w * x.x; acc[z + 1] += w * x.y; }
+    }
+#pragma unroll
+    for (int z = 0; z < ND; z++) out[qo + z] = acc[z] / sum;
+}
+// The same attention for small heads over long spans (image patches), tiled: a block is 8 query rows of one head
+// (one per warp) and walks the keys 32 at a time through shared memory, lane = key for the scores, lane = 2 dims for
+// the values, so the reads are shared and no thread waits on global memory per key.
+// grid (ceil(rows / 8), nh), 256 threads, hd = 64.
+extern "C" __global__ void span_attn_t64(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+                                         const int* __restrict__ lo, const int* __restrict__ hi, int rows, int nh, int nkv,
+                                         float scale, float* __restrict__ out) {
+    __shared__ float qs[8][64], ks[32][64], vs[32][64], ws[8][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, h = blockIdx.y, t = blockIdx.x * 8 + warp;
+    const size_t kvd = (size_t)nkv * 64, base = (size_t)(h / (nh / nkv)) * 64;
+    const bool on = t < rows;
+    int first = 0x7fffffff, last = 0;
+    for (int i = 0; i < 8; i++) {
+        int r = blockIdx.x * 8 + i;
+        if (r < rows) { first = min(first, lo[r]); last = max(last, hi[r]); }
+    }
+    for (int d = 2 * lane; d < 2 * lane + 2; d++) qs[warp][d] = on ? q[((size_t)t * nh + h) * 64 + d] * scale : 0.f;
+    const int tlo = on ? lo[t] : 0, thi = on ? hi[t] : 0;
+    float mx = -1e30f, sum = 0.f, a0 = 0.f, a1 = 0.f;
+    for (int j0 = first; j0 < last; j0 += 32) {
+        __syncthreads();
+        for (int i = tid; i < 32 * 64; i += 256) {
+            int j = j0 + (i >> 6);
+            ks[i >> 6][i & 63] = j < last ? __ldg(k + j * kvd + base + (i & 63)) : 0.f;
+            vs[i >> 6][i & 63] = j < last ? __ldg(v + j * kvd + base + (i & 63)) : 0.f;
+        }
+        __syncthreads();
+        const int j = j0 + lane;
+        float a = -1e30f;
+        if (j >= tlo && j < thi) {
+            a = 0.f;
+#pragma unroll
+            for (int d = 0; d < 64; d++) a += qs[warp][d] * ks[lane][d];
+        }
+        float m = a;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (m > mx) {
+            float f = expf(mx - m);
+            sum *= f; a0 *= f; a1 *= f;
+            mx = m;
+        }
+        float w = a > -1e29f ? expf(a - mx) : 0.f;
+        sum += warp_sum(w);
+        ws[warp][lane] = w;
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 32; i++) {
+            a0 += ws[warp][i] * vs[i][2 * lane];
+            a1 += ws[warp][i] * vs[i][2 * lane + 1];
+        }
+    }
+    if (!on) return;
+    float* o = out + ((size_t)t * nh + h) * 64 + 2 * lane;
+    o[0] = a0 / sum;
+    o[1] = a1 / sum;
+}
+
+extern "C" __global__ void span_attn(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+                                     const int* __restrict__ lo, const int* __restrict__ hi, int rows, int nh, int nkv, int hd,
+                                     float scale, float* __restrict__ out) {
+    switch (hd) {
+        case 128: span_warp<4>(q, k, v, lo, hi, rows, nh, nkv, scale, out); break;
+        case 256: span_warp<8>(q, k, v, lo, hi, rows, nh, nkv, scale, out); break;
+        case 512: span_warp<16>(q, k, v, lo, hi, rows, nh, nkv, scale, out); break;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// EmbeddingGemma 2 towers. Elementwise op over `total` values (grid total / 256, 256 threads):
+// mode 0 silu(a); 1 a += b; 2 clamp(a, lo, hi); 3 a *= b[e % m]; 4 gelu_tanh(a) * b.
+extern "C" __global__ void eg2_op(float* __restrict__ a, const float* __restrict__ b, int total, int mode, int m, float lo,
+                                  float hi) {
+    int e = blockIdx.x * 256 + threadIdx.x;
+    if (e >= total) return;
+    float x = a[e];
+    if (mode == 0) x = x / (1.f + expf(-x));
+    else if (mode == 1) x += b[e];
+    else if (mode == 2) x = fminf(fmaxf(x, lo), hi);
+    else if (mode == 3) x *= b[e % m];
+    a[e] = x;
+}
+// GLU: out[t, i] = in[t, i] * sigmoid(in[t, d + i]). grid (n * d / 256).
+extern "C" __global__ void eg2_glu(const float* __restrict__ in, float* __restrict__ out, int d, int total) {
+    int e = blockIdx.x * 256 + threadIdx.x;
+    if (e >= total) return;
+    int t = e / d, i = e % d;
+    out[e] = in[(size_t)t * 2 * d + i] / (1.f + expf(-in[(size_t)t * 2 * d + d + i]));
+}
+// causal depthwise convolution over time: w is (d, k). grid (n * d / 256).
+extern "C" __global__ void eg2_dconv(const float* __restrict__ in, float* __restrict__ out, const float* __restrict__ w,
+                                     int d, int k, int total) {
+    int e = blockIdx.x * 256 + threadIdx.x;
+    if (e >= total) return;
+    int t = e / d, i = e % d;
+    float s = 0.f;
+    for (int j = 0; j < k; j++)
+        if (t + j + 1 >= k) s += w[i * k + j] * in[(size_t)(t + j + 1 - k) * d + i];
+    out[e] = s;
+}
+// 2-D rope on (n, nh * hd): within each head, half 0 rotates by x, half 1 by y; cs / sn are (n, hd / 2). grid (n, nh).
+extern "C" __global__ void eg2_rope2d(float* __restrict__ x, int nh, int hd, const float* __restrict__ cs,
+                                      const float* __restrict__ sn) {
+    int t = blockIdx.x, h = blockIdx.y, q = hd / 4, half = hd / 2;
+    float* r = x + ((size_t)t * nh + h) * hd;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        int axis = j / q, i = j % q;
+        float* p = r + axis * half;
+        float c = cs[t * half + j], s = sn[t * half + j], u = p[i], v = p[i + q];
+        p[i] = u * c - v * s;
+        p[i + q] = v * c + u * s;
+    }
+}
+// audio attention: query t reads keys t - past .. t; logit = cap * tanh(q (k + rel[t - key]) / cap). grid (n, nh), hd threads.
+extern "C" __global__ void eg2_aattn(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+                                     const float* __restrict__ rel, int nh, int hd, int past, float cap,
+                                     float* __restrict__ out) {
+    __shared__ float part[64][8];
+    __shared__ float w[64];
+    int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int lo = t > past ? t - past : 0, nk = t - lo + 1;
+    size_t qd = (size_t)nh * hd, ho = (size_t)h * hd;
+    float qv = q[t * qd + ho + tid];
+    for (int j = 0; j < nk; j++) {
+        float a = warp_sum(qv * (k[(lo + j) * qd + ho + tid] + rel[(t - lo - j) * qd + ho + tid]));
+        if (lane == 0) part[j][warp] = a;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = -1e30f, sum = 0.f;
+        for (int j = 0; j < nk; j++) {
+            float a = 0.f;
+            for (int z = 0; z < (hd >> 5); z++) a += part[j][z];
+            w[j] = cap * tanhf(a / cap);
+            mx = fmaxf(mx, w[j]);
+        }
+        for (int j = 0; j < nk; j++) { w[j] = expf(w[j] - mx); sum += w[j]; }
+        for (int j = 0; j < nk; j++) w[j] /= sum;
+    }
+    __syncthreads();
+    float a = 0.f;
+    for (int j = 0; j < nk; j++) a += w[j] * v[(lo + j) * qd + ho + tid];
+    out[t * qd + ho + tid] = a;
+}
+// stride-2 3x3 convolution (pad 1) of (T, F, cin) then LayerNorm over channels (weight) and ReLU.
+// w is (cout, cin, 3, 3). One block per output position: grid (T2 * F2), 128 threads = one channel each (cout <= 128).
+extern "C" __global__ void eg2_conv(const float* __restrict__ x, float* __restrict__ out, const float* __restrict__ w,
+                                    const float* __restrict__ ln, int t, int f, int cin, int cout, int f2, float eps) {
+    __shared__ float red[4], mean;
+    int pos = blockIdx.x, ot = pos / f2, of = pos % f2, c = threadIdx.x;
+    float s = 0.f;
+    if (c < cout)
+        for (int dt = 0; dt < 3; dt++) {
+            int it = 2 * ot + dt - 1;
+            if (it < 0 || it >= t) continue;
+            for (int df = 0; df < 3; df++) {
+                int iff = 2 * of + df - 1;
+                if (iff < 0 || iff >= f) continue;
+                const float* xp = x + ((size_t)it * f + iff) * cin;
+                for (int ci = 0; ci < cin; ci++) s += w[((c * cin + ci) * 3 + dt) * 3 + df] * xp[ci];
+            }
+        }
+    float v = warp_sum(c < cout ? s : 0.f);
+    if ((c & 31) == 0) red[c >> 5] = v;
+    __syncthreads();
+    if (c == 0) mean = (red[0] + red[1] + red[2] + red[3]) / cout;
+    __syncthreads();
+    float d = c < cout ? s - mean : 0.f;
+    v = warp_sum(d * d);
+    __syncthreads();
+    if ((c & 31) == 0) red[c >> 5] = v;
+    __syncthreads();
+    float var = (red[0] + red[1] + red[2] + red[3]) / cout;
+    if (c < cout) out[(size_t)pos * cout + c] = fmaxf(d / sqrtf(var + eps) * ln[c], 0.f);
+}
+
+// f32 -> fp16 (the Tensor Core attention reads fp16 keys and values). grid total / 256, 256 threads.
+extern "C" __global__ void eg2_h16(const float* __restrict__ in, u16* __restrict__ out, int total) {
+    int e = blockIdx.x * 256 + threadIdx.x;
+    if (e < total) out[e] = f2h(in[e]);
 }

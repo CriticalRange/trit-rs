@@ -14,8 +14,11 @@
 pub mod act;
 pub mod cpu;
 pub mod data;
+pub mod eg2;
+pub mod eg2_media;
 pub mod formats;
 pub mod gemma4;
+pub mod gemma_tools;
 pub mod generate;
 pub mod gguf;
 pub mod grammar;
@@ -28,6 +31,7 @@ pub mod mixed;
 pub mod model;
 pub mod pool;
 pub mod qat;
+pub mod safetensors;
 pub mod tokenizer;
 
 pub use formats::{Bitmap, F32Mat, Trit5, TwoBit, Q8};

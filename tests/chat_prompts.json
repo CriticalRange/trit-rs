@@ -1,0 +1,31 @@
+{
+  "_doc": "Local chat test set for .trit models (tools\\compare_trit.ps1). 'expect' = regex that must match the answer (case-insensitive) for an automatic PASS; 'lines' = exact number of non-empty lines required. Prompts without expect/lines are read by eye. group 'v1' = the original six prompts, 'v2' = harder ones added later.",
+  "prompts": [
+    {"id": "france",   "group": "v1", "text": "What is the capital of France?", "expect": "Paris"},
+    {"id": "pens",     "group": "v1", "text": "A shop sells pens for 3 dollars each. If you buy 4 or more, you get 25 percent off the total. How much do 6 pens cost?", "expect": "13\\.5"},
+    {"id": "moon",     "group": "v1", "text": "Explain in two sentences why the Moon has phases."},
+    {"id": "fruits",   "group": "v1", "text": "List three fruits that are red.", "expect": "(apple|strawberr|cherr|raspberr|tomato|pomegranate|watermelon)"},
+    {"id": "tr_lake",  "group": "v1", "text": "Türkiye'nin en büyük gölü hangisidir?", "expect": "Van"},
+    {"id": "17x23",    "group": "v1", "text": "What is 17 times 23?", "expect": "391"},
+
+    {"id": "23x47",    "group": "v2", "text": "What is 23 times 47? Give the final number.", "expect": "1,?081"},
+    {"id": "speed",    "group": "v2", "text": "A train travels 60 km in 45 minutes. What is its average speed in km/h?", "expect": "\\b80\\b"},
+    {"id": "apples",   "group": "v2", "text": "Tom has 3 boxes with 12 apples each. He gives away 10 apples and then eats 2. How many apples are left?", "expect": "\\b24\\b"},
+    {"id": "syllogism","group": "v2", "text": "If all bloops are razzies and all razzies are lazzies, are all bloops definitely lazzies? Answer yes or no first, then explain briefly.", "expect": "^\\W*yes"},
+    {"id": "tallest",  "group": "v2", "text": "Alice is taller than Bob, and Bob is taller than Carol. Who is the shortest? Answer with one word.", "expect": "Carol"},
+    {"id": "seq",      "group": "v2", "text": "What is the next number in the sequence 2, 6, 12, 20, 30? Answer with just the number.", "expect": "\\b42\\b"},
+    {"id": "banana",   "group": "v2", "text": "How many letters are in the word 'banana'? Answer with just the number.", "expect": "\\b6\\b"},
+    {"id": "celsius",  "group": "v2", "text": "Convert 100 degrees Celsius to Fahrenheit.", "expect": "\\b212\\b"},
+    {"id": "isprime",  "group": "v2", "text": "Write a Python function is_prime(n) and show it returning True for 29 and False for 30.", "expect": "def\\s+is_prime"},
+    {"id": "three_caps","group": "v2", "text": "List exactly three European capital cities, one per line, with no other text.", "lines": 3},
+    {"id": "json",     "group": "v2", "text": "Reply with only a JSON object with the keys \"name\" and \"age\" for a person called Ada who is 36 years old.", "expect": "\"age\"\\s*:\\s*36"},
+    {"id": "orwell",   "group": "v2", "text": "Who wrote the novel '1984'? Answer in one sentence.", "expect": "Orwell"},
+    {"id": "gold",     "group": "v2", "text": "What is the chemical symbol for gold?", "expect": "\\bAu\\b"},
+    {"id": "ww2",      "group": "v2", "text": "In which year did World War II end?", "expect": "1945"},
+    {"id": "memory",   "group": "v2", "text": "My favorite color is green. My sister's favorite color is blue. What is my favorite color? Answer with one word.", "expect": "green"},
+    {"id": "tr_capital","group": "v2", "text": "Türkiye'nin başkenti neresidir?", "expect": "Ankara"},
+    {"id": "tr_math",  "group": "v2", "text": "5 ile 7'yi çarparsak kaç eder? Sadece sayıyı yaz.", "expect": "\\b35\\b"},
+    {"id": "de_capital","group": "v2", "text": "Was ist die Hauptstadt von Deutschland?", "expect": "Berlin"},
+    {"id": "es_river", "group": "v2", "text": "¿Cuál es el río más largo de Sudamérica?", "expect": "Amazonas"}
+  ]
+}

@@ -391,12 +391,12 @@ impl WgEngine {
         let nl = n - from;
         if nl == 0 {
             w.wait();
-            return Ok(Logits { vocab: c.vocab, data: Vec::new(), argmax: Vec::new() });
+            return Ok(Logits { vocab: c.vocab, data: Vec::new(), argmax: Vec::new(), hidden: Vec::new() });
         }
         let lg = read_prefix(w, &sc.logits, nl * c.vocab);
         let src = if plan.two_stage { &sc.topk.out_i } else { &sc.topk.sel_i };
         let ids = read_prefix_u32(w, src, nl * 64);
-        Ok(Logits { vocab: c.vocab, data: lg, argmax: (0..nl).map(|t| ids[t * 64]).collect() })
+        Ok(Logits { vocab: c.vocab, data: lg, argmax: (0..nl).map(|t| ids[t * 64]).collect(), hidden: Vec::new() })
     }
 }
 

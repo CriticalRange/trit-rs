@@ -11,7 +11,7 @@ fn e<E: std::fmt::Debug>(x: E) -> String {
     format!("{x:?}")
 }
 
-const SRC: &str = concat!(include_str!("kernels.cu"), include_str!("g4.cu"), include_str!("qat.cu"));
+const SRC: &str = concat!(include_str!("kernels.cu"), include_str!("g4.cu"), include_str!("qat.cu"), include_str!("mtp.cu"));
 
 /// Make nvrtc64_*.dll findable: $TRIT_NVRTC_DIR, then the pip package locations, then PATH as is.
 fn setup_nvrtc_path() {
@@ -93,11 +93,30 @@ pub struct Kernels {
     /// Tensor Core attention on the fp16 cache: [hd 128, 256, 512] x [1, 2 m-tiles] x [one buffer, two]
     pub fattn: [CudaFunction; 12],
     pub fattn_comb: CudaFunction,
+    /// the same with the position in device memory (decode, CUDA graphs): [hd 128, 256, 512] x [one buffer, two], and its merge
+    pub fattn_dev: [CudaFunction; 6],
+    pub fattn_comb_dev: CudaFunction,
+    /// multi-token-prediction drafter (mtp.cu)
+    pub mtp_matvec: CudaFunction,
+    pub mtp_topk: CudaFunction,
+    pub mtp_cand: CudaFunction,
+    pub mtp_argmax: CudaFunction,
+    pub head_norm_pos: CudaFunction,
     /// attention without Tensor Cores (same blocks and chunks as fattn): hd 128, 256, 512 x [shared-memory tiles, direct (one tile of rows)]
     pub attn_t: [CudaFunction; 6],
     /// batched dp4a QAT product (no Tensor Cores): int2 / int4 / int8, 8 tokens per weight read
     pub qat_bmv: [CudaFunction; 3],
     pub ple_finish: CudaFunction,
+    pub span_attn: CudaFunction,
+    pub fattn64: CudaFunction,
+    pub eg2_h16: CudaFunction,
+    pub span_attn_t64: CudaFunction,
+    pub eg2_op: CudaFunction,
+    pub eg2_glu: CudaFunction,
+    pub eg2_dconv: CudaFunction,
+    pub eg2_rope2d: CudaFunction,
+    pub eg2_aattn: CudaFunction,
+    pub eg2_conv: CudaFunction,
     pub softcap: CudaFunction,
     pub gelu_mul: CudaFunction,
     pub f32_mm: CudaFunction,
@@ -105,6 +124,10 @@ pub struct Kernels {
     pub qat_quant: CudaFunction,
     /// [int2, int4, int8]
     pub qat_mv: [CudaFunction; 3],
+    /// candidate decode kernels (qat_mvx*), same arguments; grid rows / QAT_MV_X_ROWS
+    pub qat_mv_x: [CudaFunction; 3],
+    /// 2 to 8 tokens: [bits 2, 4, 8] x [T = 2, 4, 8] x [1, 2 groups per lane per step]
+    pub qat_mvn: [CudaFunction; 18],
     /// batched Tensor Core: int2 / int4 / int8 for up to 8, 16, 32, 64 tokens per block
     pub qat_mma: [CudaFunction; 12],
     /// tiled Tensor Core GEMM for 64+ tokens: int2 / int4 / int8
@@ -116,6 +139,9 @@ pub struct Kernels {
 /// warps that share the keys of one attention query. Fixed, so that a token's result does not depend on the size of
 /// the batch it was computed in (float summation order), and decode, with few queries, still has parallel work
 pub const ATTN_SPLIT: usize = 8;
+
+/// rows per block of the candidate decode kernels (qat_mvx*)
+pub const QAT_MV_X_ROWS: usize = 32;
 
 pub struct Cuda {
     pub ctx: Arc<CudaContext>,
@@ -276,15 +302,34 @@ impl Cuda {
             attn_h: f("g4_attn_h")?,
             fattn: [f("g4_fattn128_1")?, f("g4_fattn256_1")?, f("g4_fattn512_1")?, f("g4_fattn128_2")?, f("g4_fattn256_2")?, f("g4_fattn512_2")?, f("g4_fattn128_1p")?, f("g4_fattn256_1p")?, f("g4_fattn512_1p")?, f("g4_fattn128_2p")?, f("g4_fattn256_2p")?, f("g4_fattn512_2p")?],
             fattn_comb: f("g4_fattn_comb")?,
+            fattn_dev: [f("g4_fattn128_dev")?, f("g4_fattn256_dev")?, f("g4_fattn512_dev")?, f("g4_fattn128_devp")?, f("g4_fattn256_devp")?, f("g4_fattn512_devp")?],
+            fattn_comb_dev: f("g4_fattn_comb_dev")?,
+            mtp_matvec: f("mtp_matvec")?,
+            mtp_topk: f("mtp_topk")?,
+            mtp_cand: f("mtp_cand")?,
+            mtp_argmax: f("mtp_argmax")?,
+            head_norm_pos: f("g4_head_norm_pos")?,
             attn_t: [f("g4_attn_t128")?, f("g4_attn_t256")?, f("g4_attn_t512")?, f("g4_attn_d128")?, f("g4_attn_d256")?, f("g4_attn_d512")?],
             qat_bmv: [f("qat_bmv2")?, f("qat_bmv4")?, f("qat_bmv8")?],
             ple_finish: f("g4_ple_finish")?,
+            span_attn: f("span_attn")?,
+            fattn64: f("g4_fattn64_2p")?,
+            eg2_h16: f("eg2_h16")?,
+            span_attn_t64: f("span_attn_t64")?,
+            eg2_op: f("eg2_op")?,
+            eg2_glu: f("eg2_glu")?,
+            eg2_dconv: f("eg2_dconv")?,
+            eg2_rope2d: f("eg2_rope2d")?,
+            eg2_aattn: f("eg2_aattn")?,
+            eg2_conv: f("eg2_conv")?,
             softcap: f("g4_softcap")?,
             gelu_mul: f("g4_gelu_mul")?,
             f32_mm: f("g4_f32_mm")?,
             scatter: f("g4_scatter")?,
             qat_quant: f("qat_quant")?,
             qat_mv: [f("qat_mv2")?, f("qat_mv4")?, f("qat_mv8")?],
+            qat_mv_x: [f("qat_mvx2")?, f("qat_mvx4")?, f("qat_mvx8")?],
+            qat_mvn: [f("qat_mvn2_2_1")?, f("qat_mvn2_2_2")?, f("qat_mvn2_4_1")?, f("qat_mvn2_4_2")?, f("qat_mvn2_8_1")?, f("qat_mvn2_8_2")?, f("qat_mvn4_2_1")?, f("qat_mvn4_2_2")?, f("qat_mvn4_4_1")?, f("qat_mvn4_4_2")?, f("qat_mvn4_8_1")?, f("qat_mvn4_8_2")?, f("qat_mvn8_2_1")?, f("qat_mvn8_2_2")?, f("qat_mvn8_4_1")?, f("qat_mvn8_4_2")?, f("qat_mvn8_8_1")?, f("qat_mvn8_8_2")?],
             qat_mma: [
                 f("qat_mma2_n8")?,
                 f("qat_mma4_n8")?,
@@ -304,7 +349,7 @@ impl Cuda {
             qat_head: f("qat_head")?,
         };
         let mut smem_optin = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN).map_err(e)? as usize;
-        for f in &k.fattn {
+        for f in k.fattn.iter().chain(&k.fattn_dev) {
             // (no static shared memory in these kernels: the whole opt-in limit is available dynamically)
             if f.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_optin as i32).is_err() {
                 smem_optin = 48 << 10;
@@ -405,6 +450,85 @@ impl Cuda {
         let mut b = self.stream.launch_builder(f);
         b.arg(&m.codes).arg(&m.scales).arg(&r).arg(&c).arg(&a.xq).arg(&a.sx).arg(&a.sumq).arg(y);
         unsafe { b.launch(cfg(warps.div_ceil(8), 256)) }.map(|_| ()).map_err(e)
+    }
+
+    /// The decode kernel for a QAT matrix of `bits` and `cols`: qat_mvx4 (two 64-weight groups per lane per step, 94% of
+    /// the memory bandwidth on E4B's matrices) for int4 with at least 32 groups per row, else qat_mv (the same integers,
+    /// bit for bit; the wider kernel leaves lanes idle on narrow rows and was not faster on int2).
+    pub fn qat_mv_best(&self, bits: usize, cols: usize) -> &CudaFunction {
+        match bits {
+            4 if cols / 64 >= 32 => &self.k.qat_mv_x[1],
+            2 => &self.k.qat_mv[0],
+            4 => &self.k.qat_mv[1],
+            _ => &self.k.qat_mv[2],
+        }
+    }
+
+    /// The product of a QAT matrix with `n` tokens, with the kernel the Gemma engine picks for that batch size (decode
+    /// matvec, dp4a batch, Tensor Core tiles or the tiled GEMM): y (n x rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qat_matmul_n(&self, bits: usize, w: &CudaSlice<u8>, scale: &CudaSlice<f32>, rows: usize, cols: usize, xq: &CudaSlice<i8>, s_in: f32, s_out: f32, n: usize, y: &mut CudaSlice<f32>) -> Res<()> {
+        let bi = match bits {
+            2 => 0,
+            4 => 1,
+            _ => 2,
+        };
+        let small = self.qat_small_batch(n, rows);
+        let mma = self.tensor_cores && n >= 4 && !small;
+        let bmv = !mma && n > 1 && !small;
+        let nti = [8, 16, 32].iter().filter(|&&c| n > c).count();
+        let tiled = mma && n >= 64 && cols % 64 == 0 && rows.div_ceil(64) * n.div_ceil(64) >= 2 * self.sms.max(1) as usize;
+        let kern = if small { self.qat_mvn_kernel(bits, cols, n) } else if tiled { &self.k.qat_gemm[bi] } else if mma { &self.k.qat_mma[bi + 3 * nti] } else if bmv { &self.k.qat_bmv[bi] } else { self.qat_mv_best(bits, cols) };
+        let (r, c, nt) = (rows as i32, cols as i32, n as i32);
+        let mut b = self.stream.launch_builder(kern);
+        b.arg(w).arg(scale).arg(&r).arg(&c).arg(xq).arg(&s_in).arg(&s_out);
+        if mma || bmv || small {
+            b.arg(&nt);
+        }
+        b.arg(y);
+        let grid = if small { (rows.div_ceil(32), 1) } else if tiled { (rows.div_ceil(64), n.div_ceil(64)) } else if mma { (rows.div_ceil(32), n.div_ceil(8 << nti)) } else if bmv { (rows.div_ceil(32), n.div_ceil(16)) } else { (rows.div_ceil(32), n) };
+        let lc = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, 1), block_dim: (if mma { 128 } else { 256 }, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(lc) }.map(|_| ()).map_err(e)
+    }
+
+    /// Whether a QAT product of `n` tokens with a matrix of `rows` runs on qat_mvn (2 to 8 tokens): not where the Tensor Core
+    /// kernel is faster, which is 4 or more tokens on a matrix of 4096 rows or more (it has too few blocks for fewer rows).
+    pub fn qat_small_batch(&self, n: usize, rows: usize) -> bool {
+        (2..=8).contains(&n) && !(self.tensor_cores && n >= 4 && rows >= 4096)
+    }
+
+    /// The kernel for a QAT matrix times 2 to 8 tokens (see qat_mvn in qat.cu).
+    pub fn qat_mvn_kernel(&self, bits: usize, cols: usize, n: usize) -> &CudaFunction {
+        let bi = match bits {
+            2 => 0,
+            4 => 1,
+            _ => 2,
+        };
+        let ti = match n {
+            0..=2 => 0,
+            3..=4 => 1,
+            _ => 2,
+        };
+        // two groups per lane per step when a row has enough of them for all 32 lanes (as qat_mv_best)
+        let ui = (cols / 64 >= 32) as usize;
+        &self.k.qat_mvn[(bi * 3 + ti) * 2 + ui]
+    }
+
+    /// Decode product of a QAT matrix (one token): y (rows) = scale * (W xq), the kernel the Gemma engine runs for every
+    /// int2 / int4 / int8 linear. `w` and `xq` in the checkpoint's byte layout (see qat.cu); `variant` 0 = qat_mv.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qat_matvec(&self, variant: usize, bits: usize, w: &CudaSlice<u8>, scale: &CudaSlice<f32>, rows: usize, cols: usize, xq: &CudaSlice<i8>, s_in: f32, s_out: f32, y: &mut CudaSlice<f32>) -> Res<()> {
+        let bi = match bits {
+            2 => 0,
+            4 => 1,
+            _ => 2,
+        };
+        let f = if variant == 0 { &self.k.qat_mv[bi] } else { self.qat_mv_best(bits, cols) };
+        let (r, c) = (rows as i32, cols as i32);
+        let mut b = self.stream.launch_builder(f);
+        b.arg(w).arg(scale).arg(&r).arg(&c).arg(xq).arg(&s_in).arg(&s_out).arg(y);
+        let grid = rows.div_ceil(QAT_MV_X_ROWS);
+        unsafe { b.launch(LaunchConfig { grid_dim: (grid as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map(|_| ()).map_err(e)
     }
 
     /// Y (ntok x rows) = X W^T for all a.ntok tokens.

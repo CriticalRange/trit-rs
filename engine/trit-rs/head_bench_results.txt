@@ -1,0 +1,49 @@
+trit-rs head_bench | SIMD Avx2Vnni | python.exe processes running: 2
+
+== output head 151936 x 2048, per token (prep + matvec [+ fused top-k + Q8 rescoring]) ==
+variant                  MB read  thr        ms    GB/s
+q8 (9.0 bpw)               350.1   16     7.994    43.8
+q4_0 (4.5 bpw)             175.0   14     4.319    40.5
+q2 asym (2.5 bpw)           97.2   14     2.257    43.1
+ternary (2.25 bpw)          87.5   14     2.292    38.2
+2stage q4_0+q8 k=16        175.1   16     4.549    38.5
+2stage q4_0+q8 k=64        175.2   16     4.436    39.5
+2stage q4_0+q8 k=256       175.6   16     4.215    41.7
+2stage q2+q8 k=16           97.3   14     2.234    43.5
+2stage q2+q8 k=64           97.4   16     2.414    40.3
+2stage q2+q8 k=256          97.8   16     2.262    43.2
+2stage ternary+q8 k=16      87.6   16     1.884    46.5
+2stage ternary+q8 k=64      87.7   10     1.960    44.7
+2stage ternary+q8 k=256      88.1   16     1.921    45.9
+
+== body: 28 layers (matvecs + activation preps), best of threads [8, 10, 12, 14, 16] ==
+
+== online Hadamard u <- u Hd on the 6144-dim ffn_down input (single thread) ==
+  AVX2 4.30 us/call (incl. 0.30 us copy) | scalar 65.90 us/call | per token (28 calls): 0.120 ms
+  down-input prep trit5 : int8 quantize+permute 13.10 us | transform + quantize+permute 32.60 us
+  down-input prep bitmap: int8 quantize+permute 14.20 us | transform + quantize+permute 24.60 us
+  down-input prep 2bit  : int8 quantize+permute 16.90 us | transform + quantize+permute 17.60 us
+  int8 per-64 quantization error of the ffn_down test input: plain 1.215% | rotated 0.589%
+
+== body with online Hadamard on ffn_down input, best of threads [8, 10, 12, 14, 16] ==
+  trit5   without   16.22 ms (14 thr) | with Hadamard   15.62 ms (16 thr, 330 MB, 21.1 GB/s) | delta -0.603 ms
+  bitmap  without   14.63 ms (14 thr) | with Hadamard   13.89 ms (14 thr, 313 MB, 22.5 GB/s) | delta -0.745 ms
+  2bit    without   11.11 ms (14 thr) | with Hadamard   11.88 ms (14 thr, 396 MB, 33.4 GB/s) | delta +0.774 ms
+
+== projected decode tok/s = body (with online Hadamard) + head (excl. attention/KV, norms, RoPE, SwiGLU) ==
+head \ body             head ms    trit5   bitmap     2bit
+q8 (9.0 bpw)              7.994     42.4     45.7     50.3
+q4_0 (4.5 bpw)            4.319     50.2     54.9     61.7
+q2 asym (2.5 bpw)         2.257     55.9     61.9     70.7
+ternary (2.25 bpw)        2.292     55.8     61.8     70.5
+2stage q4_0+q8 k=16       4.549     49.6     54.2     60.9
+2stage q4_0+q8 k=64       4.436     49.9     54.6     61.3
+2stage q4_0+q8 k=256      4.215     50.4     55.2     62.1
+2stage q2+q8 k=16         2.234     56.0     62.0     70.8
+2stage q2+q8 k=64         2.414     55.5     61.3     69.9
+2stage q2+q8 k=256        2.262     55.9     61.9     70.7
+2stage ternary+q8 k=16    1.884     57.1     63.4     72.6
+2stage ternary+q8 k=64    1.960     56.9     63.1     72.2
+2stage ternary+q8 k=256    1.921     57.0     63.2     72.4
+
+python.exe processes running at end: 2

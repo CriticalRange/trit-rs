@@ -99,7 +99,8 @@ $env:TRIT_API_KEY = "choose-your-own-secret"
 .\serve.ps1 models\gemma-4-e2b-qat-mobile.trit
 ```
 
-OpenAI-compatible: `http://127.0.0.1:8080/v1/chat/completions` (with or without streaming), `/v1/models`, `/health`.
+OpenAI-compatible: `http://127.0.0.1:8080/v1/chat/completions` and `/v1/responses` (with or without streaming), `/v1/models`,
+`/health`.
 A request with `"stream": true` or `false` gets what it asks for. To stream also when a request says neither, start the
 server with `--stream`: `.\serve.ps1 models\gemma-4-e2b-qat-mobile.trit --stream`.
 
@@ -129,7 +130,36 @@ options in your question too. A reply cut off by `max_tokens` can be incomplete 
 
 It only listens on your own computer unless you add `-listen 0.0.0.0`. It uses plain HTTP, so on a network the key and
 text are not encrypted. Text containing `<|turn>` is read as a chat control marker: remove it from untrusted input.
-One request is answered at a time; no tools or images.
+One request is answered at a time; no images.
+
+### Tools and coding agents
+
+Tool calling works on both endpoints: `tools`, `tool_choice`, `tool_calls` and `role: "tool"` results for Chat Completions;
+function and free-form (`custom`) tools for the Responses API, which is what tools like the Codex CLI speak
+(`codex-trit.ps1` shows how to point Codex at the server without touching its config). Start the server with
+`--ctx 32768 --max-tokens 2048`, since such agents send long instructions. Small models make mistakes with tools: the
+server turns the model's text-style calls into real ones and nudges it when it announces a command without making
+the call, but expect weaker results than a large hosted model. `--think` turns thinking on by default; a request's
+`reasoning_effort` overrides it.
+
+### Faster generation (speculative decoding)
+
+The server drafts a few tokens ahead and checks them in one batch, so the output is exactly what plain generation
+would give. Drafts come from earlier text (repeats, copied code, file paths) and, for E2B, from Google's small
+multi-token-prediction drafter:
+
+```powershell
+hf download google/gemma-4-E2B-it-assistant config.json model.safetensors --local-dir models\gemma4_e2b_assistant
+```
+
+If that folder exists next to an E2B model file the server uses it automatically (`--no-mtp` turns it off, `--mtp DIR`
+names another folder). `--spec-k N` sets the longest draft (0 = no speculation). The gain depends on the text: about
++20 to +40 % on repetitive output, close to nothing on free prose. The log line of each request shows how many
+drafted tokens were accepted.
+
+### More
+
+`DEVELOPMENT.md` describes the whole project (converter, other models, experiments); open work is in `TODO.md`.
 
 ## Problems
 

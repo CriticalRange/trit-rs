@@ -3,9 +3,12 @@
 //!   trit-serve --model M.trit [--api-key K | env TRIT_API_KEY] [--host 127.0.0.1] [--port 8080]
 //!              [--backend auto|cuda|cpu] [--threads N] [--gpus 0] [--batch N] [--ctx N] [--max-tokens N] [--stream]
 //!
-//! GET /health (no key), GET /v1/models, POST /v1/chat/completions (stream and non-stream).
+//! GET /health (no key), GET /v1/models, POST /v1/chat/completions and POST /v1/responses (stream and non-stream).
 //! `"stream"` in the request decides; `--stream` makes requests that do not say stream too.
-//! Thinking: `chat_template_kwargs: {"enable_thinking": true}`; the reasoning is returned in `reasoning_content`.
+//! Thinking: `chat_template_kwargs: {"enable_thinking": true}`, `reasoning_effort` (or `reasoning.effort`); `--think`
+//! for requests that say neither. The reasoning is returned in `reasoning_content`.
+//! Tools: `tools`, `tool_choice`, `tool_calls` and `role: "tool"` as in the OpenAI API (src of the prompt format:
+//! `trit::gemma_tools`).
 //! Constrained output: `response_format` (json_object, json_schema), `guided_choice` (list of strings), `grammar` (GBNF).
 //! The model is loaded once; requests are queued and generated one at a time on the main thread, and the KV cache of
 //! the previous request is kept, so the shared prefix of a multi-turn conversation is not read again.
@@ -17,12 +20,19 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use trit::generate::{default_mode, generate_constrained, SampleCfg};
+use trit::gemma_tools::{dump, parse_call, render, Msg};
+use trit::generate::{default_mode, generate_constrained, generate_spec, SampleCfg};
 use trit::grammar::{choice_gbnf, json_gbnf, Constraint, Grammar};
 use trit::json::Json;
 use trit::loader::{load_any, LinFmt};
 use trit::model::{Model, Session};
-use trit::tokenizer::{gemma_chat_think, Detok, Stream};
+use trit::tokenizer::{gemma_encode, Detok, Stream};
+use openai::{Choice, Completion, Delta, ErrorBody, Message, ModelList, ToolCall, Usage};
+
+#[path = "../openai.rs"]
+mod openai;
+#[path = "../serve_responses.rs"]
+mod responses;
 
 const MAX_HEAD: usize = 16 << 10;
 const MAX_BODY: usize = 4 << 20;
@@ -32,14 +42,22 @@ const MAX_QUEUE: usize = 16;
 /// A parsed, authorized chat request waiting for the engine
 struct Job {
     conn: TcpStream,
-    /// (role: "system" | "user" | "model", text)
-    messages: Vec<(String, String)>,
+    messages: Vec<Msg>,
+    /// the `function` objects the model may call
+    tools: Vec<Json>,
+    /// `tool_choice` that makes a call certain: the text the answer is started with
+    forced: Option<String>,
     sampling: SampleCfg,
     max_tokens: Option<usize>,
     stop: Vec<String>,
     stream: bool,
-    think: bool,
+    /// what the request says about thinking, if anything
+    think: Option<bool>,
     grammar: Option<Grammar>,
+    /// `stream_options.include_usage`: a stream ends with a chunk of token counts
+    include_usage: bool,
+    /// set for /v1/responses, which has its own answer format
+    responses: Option<responses::Writer>,
 }
 
 struct Shared {
@@ -50,22 +68,6 @@ struct Shared {
 }
 
 // ----------------------------------------------------------------------------------------------- HTTP helpers
-fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o
-}
-
 fn respond(c: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
     write!(c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
     c.flush()
@@ -73,7 +75,7 @@ fn respond(c: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
 
 fn error(c: &mut TcpStream, status: &str, message: &str) {
     let kind = if status.starts_with('5') { "server_error" } else { "invalid_request_error" };
-    respond(c, status, &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"{kind}\"}}}}", esc(message))).ok();
+    respond(c, status, &openai::json(&ErrorBody::new(kind, None, message))).ok();
 }
 
 /// Comparison whose time depends only on the length of the presented key, not on where it differs.
@@ -183,6 +185,65 @@ fn text_of(content: &Json) -> Result<String, String> {
     }
 }
 
+fn message_of(m: &Json) -> Result<Msg, String> {
+    let string = |j: &Json, k: &str| match j.get(k) {
+        Some(Json::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let role = match m.get("role") {
+        Some(Json::Str(r)) if r == "system" || r == "developer" => "system",
+        Some(Json::Str(r)) if r == "user" => "user",
+        Some(Json::Str(r)) if r == "assistant" => "model",
+        Some(Json::Str(r)) if r == "tool" => "tool",
+        _ => return Err("role must be system, developer, user, assistant or tool".into()),
+    };
+    let mut calls = Vec::new();
+    if let Some(Json::Arr(a)) = m.get("tool_calls") {
+        for c in a {
+            let f = c.get("function").ok_or("tool call without a function")?;
+            let args = match f.get("arguments") {
+                Some(Json::Str(s)) if !s.trim().is_empty() => parse_json(s.as_bytes()).map_err(|e| format!("tool call arguments: {e}"))?,
+                Some(o @ Json::Obj(_)) => o.clone(),
+                _ => Json::Obj(Default::default()),
+            };
+            calls.push((string(c, "id"), string(f, "name"), args));
+        }
+    }
+    let text = match m.get("content") {
+        Some(Json::Null) | None if !calls.is_empty() => String::new(),
+        Some(c) => text_of(c)?,
+        None => return Err("message without content".into()),
+    };
+    let reasoning = string(m, "reasoning_content");
+    Ok(Msg { role: role.into(), text, reasoning, calls, call_id: string(m, "tool_call_id"), name: string(m, "name") })
+}
+
+/// `tools` and `tool_choice`: the functions to declare, and the start of the answer when a call is required.
+fn tools_of(j: &Json) -> Result<(Vec<Json>, Option<String>), String> {
+    let mut tools = Vec::new();
+    match j.get("tools") {
+        None | Some(Json::Null) => {}
+        Some(Json::Arr(a)) => {
+            for t in a {
+                let f = t.get("function").filter(|f| matches!(f.get("name"), Some(Json::Str(_)))).ok_or("each tool must be {\"type\": \"function\", \"function\": {\"name\": ...}}")?;
+                tools.push(f.clone());
+            }
+        }
+        _ => return Err("tools must be an array".into()),
+    }
+    let forced = match j.get("tool_choice") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(s)) if s == "auto" => None,
+        Some(Json::Str(s)) if s == "none" => return Ok((Vec::new(), None)),
+        Some(Json::Str(s)) if s == "required" && !tools.is_empty() => Some("<|tool_call>".to_string()),
+        Some(c) => match c.get("function").and_then(|f| f.get("name")) {
+            Some(Json::Str(n)) if tools.iter().any(|t| matches!(t.get("name"), Some(Json::Str(x)) if x == n)) => Some(format!("<|tool_call>call:{n}{{")),
+            _ => return Err("tool_choice must be auto, none, required or name one of the tools".into()),
+        },
+    };
+    Ok((tools, forced))
+}
+
 /// The grammar a request asks for, if any (at most one of the three ways).
 fn grammar_of(j: &Json) -> Result<Option<Grammar>, String> {
     let given = |k: &str| j.get(k).filter(|v| !matches!(v, Json::Null));
@@ -226,20 +287,10 @@ fn chat_job(conn: TcpStream, body: &[u8], stream_default: bool) -> Result<Job, (
         let Some(Json::Arr(msgs)) = j.get("messages") else { return Err("messages must be an array".into()) };
         let mut messages = Vec::new();
         for m in msgs {
-            let role = match m.get("role") {
-                Some(Json::Str(r)) if r == "system" || r == "developer" => "system",
-                Some(Json::Str(r)) if r == "user" => "user",
-                Some(Json::Str(r)) if r == "assistant" => "model",
-                _ => return Err("role must be system, developer, user or assistant".into()),
-            };
-            if role == "system" && !messages.is_empty() {
-                return Err("a system message must come first".into());
-            }
-            messages.push((role.to_string(), text_of(m.get("content").ok_or("message without content")?)?));
+            messages.push(message_of(m)?);
         }
-        if !messages.iter().any(|(r, _)| r == "user") {
-            return Err("messages need at least one user message".into());
-        }
+        let messages = one_system(messages)?;
+        let (tools, forced) = tools_of(&j)?;
         let stop = match j.get("stop") {
             None | Some(Json::Null) => Vec::new(),
             Some(Json::Str(s)) => vec![s.clone()],
@@ -249,7 +300,7 @@ fn chat_job(conn: TcpStream, body: &[u8], stream_default: bool) -> Result<Job, (
         let max_tokens = num("max_completion_tokens", 1.0, 1e9)?.or(num("max_tokens", 1.0, 1e9)?).map(|v| v as usize);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let sampling = SampleCfg {
-            temp: num("temperature", 0.0, 2.0)?.unwrap_or(1.0) as f32,
+            temp: num("temperature", 0.0, 2.0)?.unwrap_or(if tools.is_empty() { 0.7 } else { 0.3 }) as f32,
             top_p: num("top_p", 0.0, 1.0)?.unwrap_or(0.95) as f32,
             top_k: num("top_k", 0.0, 1e6)?.unwrap_or(64.0) as usize,
             seed: num("seed", 0.0, 9e15)?.map(|v| v as u64).unwrap_or(now),
@@ -257,6 +308,7 @@ fn chat_job(conn: TcpStream, body: &[u8], stream_default: bool) -> Result<Job, (
             presence_penalty: num("presence_penalty", -2.0, 2.0)?.unwrap_or(0.0) as f32,
             repeat_last_n: 256,
             penalize_prompt: false,
+            no_empty: true,
             ..SampleCfg::default()
         };
         // `"stream": true|false` decides; a request that says neither follows --stream
@@ -265,19 +317,96 @@ fn chat_job(conn: TcpStream, body: &[u8], stream_default: bool) -> Result<Job, (
             _ => stream_default,
         };
         let think = match j.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")).or_else(|| j.get("enable_thinking")) {
-            None | Some(Json::Null) => false,
-            Some(Json::Bool(b)) => *b,
+            None | Some(Json::Null) => effort_thinks(j.get("reasoning_effort")),
+            Some(Json::Bool(b)) => Some(*b),
             _ => return Err("enable_thinking must be true or false".into()),
         };
-        Ok((messages, sampling, max_tokens, stop.into_iter().filter(|s: &String| !s.is_empty()).collect(), stream, think, grammar_of(&j)?))
+        let include_usage = matches!(j.get("stream_options").and_then(|o| o.get("include_usage")), Some(Json::Bool(true)));
+        let grammar = grammar_of(&j)?;
+        if grammar.is_some() && !tools.is_empty() {
+            return Err("tools cannot be combined with constrained output".into());
+        }
+        let stop = stop.into_iter().filter(|s: &String| !s.is_empty()).collect();
+        Ok(Job { conn: conn.try_clone().map_err(|e| e.to_string())?, messages, tools, forced, sampling, max_tokens, stop, stream, think, grammar, include_usage, responses: None })
     })();
     match parsed {
-        Ok((messages, sampling, max_tokens, stop, stream, think, grammar)) => Ok(Job { conn, messages, sampling, max_tokens, stop, stream, think, grammar }),
+        Ok(job) => Ok(job),
         Err(e) => Err((conn, e)),
     }
 }
 
+/// Gemma has one system turn, at the start: clients may send several or send them late, so join them there.
+fn one_system(messages: Vec<Msg>) -> Result<Vec<Msg>, String> {
+    let (system, mut messages): (Vec<_>, Vec<_>) = messages.into_iter().partition(|m| m.role == "system");
+    if !system.is_empty() {
+        let text = system.into_iter().map(|m| m.text).collect::<Vec<_>>().join("\n\n");
+        messages.insert(0, Msg { role: "system".into(), text, ..Msg::default() });
+    }
+    if !messages.iter().any(|m| m.role == "user") {
+        return Err("messages need at least one user message".into());
+    }
+    Ok(messages)
+}
+
+fn responses_job(conn: TcpStream, body: &[u8], stream_default: bool) -> Result<Job, (TcpStream, String)> {
+    let parsed = (|| -> Result<_, String> {
+        let j = parse_json(body)?;
+        let num = |k: &str| match j.get(k) {
+            Some(Json::Num(v)) if v.is_finite() && *v >= 0.0 => Some(*v),
+            _ => None,
+        };
+        let messages = one_system(responses::messages(&j)?)?;
+        let tools = responses::Tools::of(&j);
+        let forced = match j.get("tool_choice") {
+            Some(Json::Str(s)) if s == "required" && !tools.functions.is_empty() => Some("<|tool_call>".to_string()),
+            _ => None,
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        // clients of this API (coding agents) send no temperature; a low one keeps tool calls well formed
+        let sampling = SampleCfg {
+            temp: num("temperature").map_or(if tools.functions.is_empty() { 0.7 } else { 0.3 }, |v| v.min(2.0) as f32),
+            top_p: num("top_p").map_or(0.95, |v| v.min(1.0) as f32),
+            top_k: 64,
+            seed: now,
+            repeat_last_n: 256,
+            penalize_prompt: false,
+            no_empty: true,
+            ..SampleCfg::default()
+        };
+        let max_tokens = Some(num("max_output_tokens").map_or(4096, |v| v.max(1.0) as usize));
+        let think = effort_thinks(j.get("reasoning").and_then(|r| r.get("effort")));
+        let stream = match j.get("stream") {
+            Some(Json::Bool(b)) => *b,
+            _ => stream_default,
+        };
+        let functions = tools.functions.clone();
+        Ok((messages, functions, forced, sampling, max_tokens, stream, think, responses::Writer::new(tools)))
+    })();
+    match parsed {
+        Ok((messages, tools, forced, sampling, max_tokens, stream, think, writer)) => {
+            Ok(Job { conn, messages, tools, forced, sampling, max_tokens, stop: Vec::new(), stream, think, grammar: None, include_usage: false, responses: Some(writer) })
+        }
+        Err(e) => Err((conn, e)),
+    }
+}
+
+/// `reasoning_effort`: "none" and "minimal" turn thinking off, any other level on.
+fn effort_thinks(effort: Option<&Json>) -> Option<bool> {
+    match effort {
+        Some(Json::Str(e)) => Some(e != "none" && e != "minimal"),
+        _ => None,
+    }
+}
+
 /// Route one connection: answer directly, or hand the chat request to the engine queue.
+/// What a stream sends to the client as it is generated.
+enum Piece<'a> {
+    Content(&'a str),
+    Reasoning(&'a str),
+    /// a finished call and its index
+    Call(usize, &'a (String, String, String)),
+}
+
 fn serve(mut c: TcpStream, sh: &Shared) {
     c.set_read_timeout(Some(Duration::from_secs(30))).ok();
     c.set_write_timeout(Some(Duration::from_secs(60))).ok();
@@ -294,10 +423,10 @@ fn serve(mut c: TcpStream, sh: &Shared) {
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/models") => {
-            let b = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"trit\"}}]}}", esc(&sh.model_id));
-            respond(&mut c, "200 OK", &b).ok();
+            let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            respond(&mut c, "200 OK", &openai::json(&ModelList::one(&sh.model_id, created))).ok();
         }
-        ("POST", "/v1/chat/completions") => match chat_job(c, &req.body, sh.stream) {
+        ("POST", path @ ("/v1/chat/completions" | "/v1/responses")) => match if path == "/v1/responses" { responses_job(c, &req.body, sh.stream) } else { chat_job(c, &req.body, sh.stream) } {
             Ok(job) => match sh.queue.try_send(job) {
                 Ok(()) => {}
                 Err(TrySendError::Full(mut j)) | Err(TrySendError::Disconnected(mut j)) => error(&mut j.conn, "503 Service Unavailable", "the request queue is full, retry later"),
@@ -316,37 +445,84 @@ struct Engine<'a> {
     model_id: String,
     ctx: Option<usize>,
     default_max: usize,
+    /// thinking for requests that do not say
+    think: bool,
+    /// longest speculative draft (0 = off)
+    spec_k: usize,
+    /// a multi-token-prediction drafter is loaded (--mtp)
+    mtp: bool,
     served: u64,
 }
 
-fn chunk(id: &str, created: u64, model: &str, delta: &str, finish: Option<&str>) -> String {
-    let fin = finish.map_or("null".into(), |f| format!("\"{f}\""));
-    format!(
-        "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{fin}}}]}}\n\n",
-        esc(model)
-    )
+/// Small models often write a call as text instead: `<action>` around a (fenced) JSON object
+/// `{"action": name, ...arguments}` or `{"name": name, "arguments": {...}}`. Returns where the block is, and the call
+/// if it names an offered tool.
+fn action_call(text: &str, tools: &[Json]) -> Option<(usize, usize, String, String)> {
+    let start = text.find(ACTION)?;
+    let end = text[start..].find("</action>").map_or(text.len(), |i| start + i + "</action>".len());
+    let block = &text[start..end];
+    let Json::Obj(mut o) = parse_json(block[block.find('{')?..=block.rfind('}')?].as_bytes()).ok()? else { return None };
+    let Some(Json::Str(name)) = o.remove("action").or_else(|| o.remove("name")) else { return None };
+    if !tools.iter().any(|t| matches!(t.get("name"), Some(Json::Str(x)) if *x == name)) {
+        return None;
+    }
+    let args = match o.remove("arguments") {
+        Some(a @ Json::Obj(_)) => a,
+        _ => Json::Obj(o),
+    };
+    Some((start, end, name, dump(&args)))
+}
+
+const ACTION: &str = "<action>";
+
+/// True when an answer ends by saying what it is about to do ("I'll try dir instead.") instead of doing it.
+fn announces(answer: &str) -> bool {
+    // a full stop ends a sentence only before a space, so that "README.md" stays whole
+    let line = answer.trim_end().trim_end_matches(['.', '!', ':']).rsplit('\n').next().unwrap_or("");
+    let last = line.rsplit(". ").next().unwrap_or("").rsplit("! ").next().unwrap_or("").trim();
+    let last = last.to_lowercase().replace('\u{2019}', "'");
+    !last.ends_with('?')
+        && !last.starts_with("if ")
+        && !last.contains("you") // said to the user, not an action
+        && !last.contains("let me know")
+        && ["i'll ", "i will ", "i am going to ", "i'm going to ", "let me ", "let's ", "now i "].iter().any(|p| last.contains(p))
 }
 
 impl Engine<'_> {
     fn run(&mut self, mut job: Job) {
         let m: &Model = self.session.m;
-        let ids = match gemma_chat_think(&self.tokenizer, m.bos, &job.messages, job.think) {
-            Ok(i) => i,
+        let think = job.think.unwrap_or(self.think);
+        let mut prompt = render(&job.messages, &job.tools, think);
+        // after a tool response a thinking answer starts inside its thought channel
+        let thinking = prompt.ends_with("<|channel>thought\n");
+        prompt.push_str(job.forced.as_deref().unwrap_or(""));
+        let ids = match gemma_encode(&self.tokenizer, &prompt) {
+            Ok(i) => m.bos.into_iter().chain(i).collect::<Vec<u32>>(),
             Err(e) => return error(&mut job.conn, "400 Bad Request", &e),
         };
-        let mut n = job.max_tokens.unwrap_or(self.default_max).min(self.default_max.max(8192));
+        // thoughts count as output: give a thinking answer more room
+        let mut n = job.max_tokens.unwrap_or(if think { self.default_max.max(4096) } else { self.default_max }).min(self.default_max.max(8192));
         if let Some(ctx) = self.ctx {
             if ids.len() >= ctx {
-                return error(&mut job.conn, "400 Bad Request", &format!("the prompt has {} tokens, the context limit is {ctx}", ids.len()));
+                let msg = format!("the prompt has {} tokens, the context limit is {ctx}", ids.len());
+                return match job.responses.as_mut() {
+                    Some(w) => w.fail(&mut job.conn, false, "context_length_exceeded", &msg),
+                    None => error(&mut job.conn, "400 Bad Request", &msg),
+                };
             }
             n = n.min(ctx - ids.len());
         }
         self.served += 1;
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let id = format!("chatcmpl-{created}-{}", self.served);
-        if job.stream {
+        let wire = openai::Stream { id: &id, created, model: &self.model_id };
+        if let Some(w) = job.responses.as_mut() {
+            if w.start(&mut job.conn, job.stream, self.served, created, &self.model_id).is_err() {
+                return;
+            }
+        } else if job.stream {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            let first = chunk(&id, created, &self.model_id, "{\"role\":\"assistant\",\"content\":\"\"}", None);
+            let first = wire.chunk(Delta { role: Some("assistant"), content: Some(""), ..Delta::default() }, None);
             if job.conn.write_all(head.as_bytes()).and_then(|_| job.conn.write_all(first.as_bytes())).is_err() {
                 return;
             }
@@ -357,26 +533,43 @@ impl Engine<'_> {
         let channel = (self.tokenizer.token_to_id("<|channel>"), self.tokenizer.token_to_id("<channel|>"));
         let (mut utf8, mut text, mut sent, mut made, mut stopped, mut gone) = (Stream::default(), String::new(), 0usize, 0usize, false, false);
         // the reasoning channel: `<|channel>thought\n ... <channel|>`; its name line is not part of the text
-        let (mut reasoning, mut inside, mut label) = (String::new(), false, false);
+        let (mut reasoning, mut inside, mut label) = (String::new(), thinking && job.forced.is_none(), false);
+        // a tool call being written (`call:name{...}`), and the finished ones as (id, name, arguments)
+        let token = |s: &str| self.tokenizer.token_to_id(s);
+        let (call_open, call_close, quote) = (token("<|tool_call>"), token("<tool_call|>"), token("<|\"|>"));
+        let mut call: Option<String> = job.forced.as_ref().map(|f| f["<|tool_call>".len()..].to_string());
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let (use_tools, served) = (!job.tools.is_empty(), self.served);
         let eos: Vec<u32> = (0..m.cfg.vocab as u32).filter(|&t| m.cfg.is_eos(t)).collect();
         let detok_ref = detok;
         let mut constraint = job.grammar.take().map(|g| {
             let think = match channel {
-                (Some(o), Some(c)) if job.think => Some((o, c)),
+                (Some(o), Some(c)) if think => Some((o, c)),
                 _ => None,
             };
             Constraint::new(g, Box::new(move |t| detok_ref.bytes(t)), eos, think)
         });
+        let (spec_k, use_mtp) = (self.spec_k, self.mtp);
         let session = &mut self.session;
-        let (model_id, conn, stop, stream) = (&self.model_id, &mut job.conn, &job.stop, job.stream);
-        let mut send = |field: &str, piece: &str| {
-            let delta = format!("{{\"{field}\":\"{}\"}}", esc(piece));
-            conn.write_all(chunk(&id, created, model_id, &delta, None).as_bytes()).and_then(|_| conn.flush()).is_err()
+        let (conn, stop, stream) = (&mut job.conn, &job.stop, job.stream);
+        let writer = &mut job.responses;
+        let mut send = |piece: Piece| {
+            if let Some(w) = writer.as_mut() {
+                // the text streams as it comes; calls are reported together at the end, reasoning not at all
+                return matches!(piece, Piece::Content(t) if w.delta(conn, t).is_err());
+            }
+            let out = match piece {
+                Piece::Content(t) => wire.chunk(Delta { content: Some(t), ..Delta::default() }, None),
+                Piece::Reasoning(t) => wire.chunk(Delta { reasoning_content: Some(t), ..Delta::default() }, None),
+                Piece::Call(i, c) => wire.call(i, c),
+            };
+            conn.write_all(out.as_bytes()).and_then(|_| conn.flush()).is_err()
         };
         let t = Instant::now();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            generate_constrained(session, &ids, n, &job.sampling, constraint.as_mut(), &mut |tok| {
+            let mut on_token = |tok: u32| {
                 made += 1;
+                stopped = false; // a continued answer goes on after its first end marker
                 if m.cfg.is_eos(tok) {
                     stopped = true;
                     return false;
@@ -388,6 +581,34 @@ impl Engine<'_> {
                 if Some(tok) == channel.1 {
                     (inside, label) = (false, false);
                     return true;
+                }
+                if use_tools && Some(tok) == call_open {
+                    if stream && text.len() > sent {
+                        gone = send(Piece::Content(&text[sent..]));
+                    }
+                    sent = text.len();
+                    call = Some(String::new());
+                    return !gone;
+                }
+                if let Some(buf) = call.as_mut() {
+                    if Some(tok) == call_close {
+                        match parse_call(buf) {
+                            Some((name, args)) => {
+                                let c = (format!("call_{created}{served}_{}", calls.len()), name, dump(&args));
+                                if stream {
+                                    gone = send(Piece::Call(calls.len(), &c));
+                                }
+                                calls.push(c);
+                            }
+                            None => text.push_str(buf),
+                        }
+                        call = None;
+                    } else if Some(tok) == quote {
+                        buf.push_str("<|\"|>");
+                    } else {
+                        buf.push_str(&utf8.push(detok.bytes(tok)));
+                    }
+                    return !gone;
                 }
                 let mut piece = utf8.push(detok.bytes(tok)).to_string();
                 if inside {
@@ -403,7 +624,7 @@ impl Engine<'_> {
                     if !piece.is_empty() {
                         reasoning.push_str(&piece);
                         if stream {
-                            gone = send("reasoning_content", &piece);
+                            gone = send(Piece::Reasoning(&piece));
                         }
                     }
                     return !gone;
@@ -416,7 +637,8 @@ impl Engine<'_> {
                 // hold back a tail that could still turn into a stop string
                 let mut keep = 0;
                 if !stopped {
-                    for s in stop {
+                    let held = use_tools.then_some(ACTION);
+                    for s in stop.iter().map(String::as_str).chain(held) {
                         for l in (1..s.len()).rev() {
                             if l > keep && s.is_char_boundary(l) && text[sent..].ends_with(&s[..l]) {
                                 keep = l;
@@ -425,13 +647,59 @@ impl Engine<'_> {
                         }
                     }
                 }
-                let upto = text.len() - keep;
+                let mut upto = text.len() - keep;
+                if use_tools {
+                    if let Some(at) = text[sent..].find(ACTION) {
+                        upto = upto.min(sent + at);
+                    }
+                }
                 if stream && upto > sent {
-                    gone = send("content", &text[sent..upto]);
+                    gone = send(Piece::Content(&text[sent..upto]));
                 }
                 sent = upto;
                 !stopped && !gone
-            })
+            };
+            // speculative decoding (prompt lookup) where the output is free text; a grammar keeps the plain loop
+            let (mut out, stats) = if spec_k > 0 && constraint.is_none() {
+                generate_spec(session, &ids, n, &job.sampling, spec_k, use_mtp, &mut on_token)
+            } else {
+                generate_constrained(session, &ids, n, &job.sampling, constraint.as_mut(), &mut on_token)
+            };
+            // a reply of thoughts alone shows the client nothing and ends its turn: close the thought, ask on
+            if let (None, true, (Some(begin), Some(end))) = (&job.forced, think, channel) {
+                let ended = out.last().is_some_and(|&t| m.cfg.is_eos(t));
+                let closed = out.iter().rposition(|&t| t == end);
+                let answer = match closed {
+                    Some(i) => &out[i + 1..],
+                    None if thinking || out.contains(&begin) => &[],
+                    None => &out[..],
+                };
+                let silent = answer.iter().all(|&t| detok.bytes(t).iter().all(u8::is_ascii_whitespace));
+                if ended && silent && !call_open.is_some_and(|c| out.contains(&c)) {
+                    out.pop();
+                    if closed.is_none() {
+                        out.push(end);
+                        on_token(end);
+                    }
+                    let again: Vec<u32> = ids.iter().copied().chain(out.iter().copied()).collect();
+                    let (more, _) = generate_constrained(session, &again, n.max(512), &job.sampling, None, &mut on_token);
+                    out.extend(more);
+                }
+            }
+            // small models often stop right after announcing a command: continue the turn with the call itself
+            if let (true, None, Some(open)) = (use_tools, &job.forced, call_open) {
+                let ended = out.last().is_some_and(|&t| m.cfg.is_eos(t));
+                let said: Vec<u8> = out.iter().flat_map(|&t| detok.bytes(t).to_vec()).collect();
+                if ended && !out.contains(&open) && announces(&String::from_utf8_lossy(&said)) {
+                    out.pop();
+                    out.push(open);
+                    on_token(open);
+                    let again: Vec<u32> = ids.iter().copied().chain(out.iter().copied()).collect();
+                    let (more, _) = generate_constrained(session, &again, n.max(512), &job.sampling, None, &mut on_token);
+                    out.extend(more);
+                }
+            }
+            (out, stats)
         }));
         drop(send);
         let (_, stats) = match outcome {
@@ -442,36 +710,70 @@ impl Engine<'_> {
                 self.session.reset();
                 self.session.kv.reserve = 0;
                 eprintln!("[serve] generation failed: {msg}");
-                if job.stream {
-                    job.conn.write_all(format!("data: {{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}\n\n", esc(&msg)).as_bytes()).ok();
+                if let Some(w) = job.responses.as_mut() {
+                    let code = if msg.contains("does not fit") { "context_length_exceeded" } else { "server_error" };
+                    w.fail(&mut job.conn, job.stream, code, &msg);
+                } else if job.stream {
+                    job.conn.write_all(openai::sse(&ErrorBody::new("server_error", None, &msg)).as_bytes()).ok();
                 } else {
                     error(&mut job.conn, "500 Internal Server Error", &msg);
                 }
                 return;
             }
         };
-        let finish = if stopped { "stop" } else { "length" };
-        if job.stream {
+        // a call that was cut off is returned as plain text, so that nothing is lost
+        if let Some(cut) = call.take() {
+            text.push_str(&cut);
+        }
+        if use_tools {
+            if let Some((start, end, name, args)) = action_call(&text, &job.tools) {
+                let c = (format!("call_{created}{served}_{}", calls.len()), name, args);
+                text.replace_range(start..end, "");
+                text.truncate(text.trim_end().len());
+                sent = sent.min(text.len());
+                if job.stream && job.responses.is_none() {
+                    job.conn.write_all(wire.call(calls.len(), &c).as_bytes()).ok();
+                }
+                calls.push(c);
+            }
+        }
+        let finish = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
+        if let Some(w) = job.responses.as_mut() {
+            let usage = responses::Usage { input: ids.len(), output: made };
+            w.finish(&mut job.conn, job.stream, &text, &text[sent.min(text.len())..], &calls, usage, finish == "length").ok();
+        } else if job.stream {
             let mut tail = String::new();
             if text.len() > sent {
-                tail = chunk(&id, created, &self.model_id, &format!("{{\"content\":\"{}\"}}", esc(&text[sent..])), None);
+                tail = wire.chunk(Delta { content: Some(&text[sent..]), ..Delta::default() }, None);
             }
-            tail.push_str(&chunk(&id, created, &self.model_id, "{}", Some(finish)));
+            tail.push_str(&wire.chunk(Delta::default(), Some(finish)));
+            if job.include_usage {
+                tail.push_str(&wire.usage(Usage::new(ids.len(), made)));
+            }
             tail.push_str("data: [DONE]\n\n");
             job.conn.write_all(tail.as_bytes()).ok();
         } else {
-            let thought = if reasoning.is_empty() { String::new() } else { format!(",\"reasoning_content\":\"{}\"", esc(&reasoning)) };
-            let body = format!(
-                "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{thought}}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{made},\"total_tokens\":{}}}}}",
-                esc(&self.model_id),
-                esc(&text),
-                ids.len(),
-                ids.len() + made
-            );
-            respond(&mut job.conn, "200 OK", &body).ok();
+            let answer = Completion {
+                id: &id,
+                object: "chat.completion",
+                created,
+                model: &self.model_id,
+                choices: [Choice {
+                    index: 0,
+                    message: Message {
+                        role: "assistant",
+                        content: if text.is_empty() && !calls.is_empty() { None } else { Some(&text) },
+                        reasoning_content: (!reasoning.is_empty()).then_some(reasoning.as_str()),
+                        tool_calls: calls.iter().map(ToolCall::of).collect(),
+                    },
+                    finish_reason: finish,
+                }],
+                usage: Usage::new(ids.len(), made),
+            };
+            respond(&mut job.conn, "200 OK", &openai::json(&answer)).ok();
         }
         // counts and timing only: never request contents or keys
-        eprintln!("[serve] #{}: {} prompt tokens, {made} generated, {:.1}s ({:.1} tok/s generation)", self.served, ids.len(), t.elapsed().as_secs_f64(), stats.gen_tps());
+        eprintln!("[serve] #{}: {} prompt tokens, {made} generated, {} tools offered, {} tool calls, thinking {}, {}/{} drafted tokens accepted, {:.1}s ({:.1} tok/s generation)", self.served, ids.len(), job.tools.len(), calls.len(), if think { "on" } else { "off" }, stats.accepted, stats.drafted, t.elapsed().as_secs_f64(), stats.gen_tps());
     }
 }
 
@@ -498,7 +800,7 @@ fn main() {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let num = |k: &str| get(k).map(|v| v.parse::<usize>().unwrap_or_else(|_| panic!("bad value for {k}: {v}")));
     let Some(model_p) = get("--model") else {
-        eprintln!("usage: trit-serve --model M.trit [--api-key K] [--host 127.0.0.1] [--port 8080] [--backend auto] [--ctx N] [--max-tokens N] [--stream] [--batch N] [--threads N] [--gpus 0]");
+        eprintln!("usage: trit-serve --model M.trit [--api-key K] [--host 127.0.0.1] [--port 8080] [--backend auto] [--ctx N] [--max-tokens N] [--stream] [--think] [--spec-k N] [--mtp DIR | --no-mtp] [--batch N] [--threads N] [--gpus 0]");
         std::process::exit(2);
     };
     if let Some(g) = get("--gpus") {
@@ -520,6 +822,23 @@ fn main() {
     let be = trit_gpu::backend::make_backend_for(&get("--backend").unwrap_or("auto".into()), threads, &m).unwrap_or_else(|e| panic!("{e}"));
     let model_id = std::path::Path::new(&model_p).file_stem().map_or("trit".into(), |s| s.to_string_lossy().into_owned());
 
+    // --mtp <dir>: Google's Gemma 4 "assistant" drafter, as a source of speculative drafts
+    // (not given: the drafter next to an E2B model file, models/gemma4_e2b_assistant, is used when it is there)
+    let auto_dir = std::path::Path::new(&model_p).parent().map(|d| d.join("gemma4_e2b_assistant"));
+    let auto = (model_p.to_ascii_lowercase().contains("e2b") && !args.iter().any(|a| a == "--no-mtp"))
+        .then(|| auto_dir.filter(|d| d.join("model.safetensors").exists()))
+        .flatten()
+        .map(|d| d.to_string_lossy().into_owned());
+    let mtp = match get("--mtp").or(auto) {
+        Some(dir) => match be.load_mtp(&dir) {
+            Ok(()) => true,
+            Err(er) => {
+                eprintln!("[mtp] not used: {er}");
+                false
+            }
+        },
+        None => false,
+    };
     let mut session = Session::new(be.as_ref(), &m, default_mode(m.head.screen.is_some()));
     session.chunk = batch;
     // one token now, so that the upload happens before the first request
@@ -560,7 +879,7 @@ fn main() {
         }
     });
 
-    let mut engine = Engine { session, tokenizer, detok: Detok::for_model(&m), model_id, ctx, default_max: num("--max-tokens").unwrap_or(1024), served: 0 };
+    let mut engine = Engine { session, tokenizer, detok: Detok::for_model(&m), model_id, ctx, default_max: num("--max-tokens").unwrap_or(1024), served: 0, think: std::env::args().any(|a| a == "--think"), spec_k: num("--spec-k").unwrap_or(4), mtp };
     for job in rx {
         engine.run(job);
     }

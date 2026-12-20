@@ -40,6 +40,8 @@ pub struct SampleCfg {
     pub penalize_prompt: bool,
     /// internal: number of leading history tokens the repetition controls ignore (set by the generators)
     pub skip_prefix: usize,
+    /// the first new token may not be an end-of-sequence one, so that the answer is never empty
+    pub no_empty: bool,
 }
 impl Default for SampleCfg {
     fn default() -> Self {
@@ -56,6 +58,7 @@ impl Default for SampleCfg {
             no_repeat_ngram: 0,
             penalize_prompt: true,
             skip_prefix: 0,
+            no_empty: false,
         }
     }
 }
@@ -84,6 +87,7 @@ impl SampleCfg {
             no_repeat_ngram: p(get, "--no-repeat-ngram", d.no_repeat_ngram),
             penalize_prompt: d.penalize_prompt, // callers turn this off in chat mode
             skip_prefix: 0,
+            no_empty: d.no_empty,
         }
     }
 
@@ -252,10 +256,74 @@ impl GenStats {
     }
 }
 
+/// The tokens `sample_top` draws from, with their weights (not normalized), best first: top-k on the raw logits (one pass
+/// over the vocabulary, no sort of it), then temperature, min-p and top-p over those k candidates, as Hugging Face does.
+/// For a 262k vocabulary the dense path costs milliseconds.
+fn top_candidates(l: &[f32], c: &SampleCfg) -> Vec<(u32, f32)> {
+    let k = c.top_k.min(l.len()).max(1);
+    let mut top: Vec<(f32, u32)> = l.iter().take(k).enumerate().map(|(i, &v)| (v, i as u32)).collect();
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut floor = top[k - 1].0;
+    for (i, &v) in l.iter().enumerate().skip(k) {
+        if v > floor {
+            let at = top.partition_point(|e| e.0 >= v);
+            top.insert(at, (v, i as u32));
+            top.pop();
+            floor = top[k - 1].0;
+        }
+    }
+    let (t, mx) = (c.temp.max(1e-6), top[0].0);
+    let mut p: Vec<f32> = top.iter().map(|e| ((e.0 - mx) / t).exp()).collect();
+    if c.min_p > 0.0 {
+        p.iter_mut().for_each(|v| if *v < c.min_p { *v = 0.0 });
+    }
+    let total: f32 = p.iter().sum();
+    let mut keep = k;
+    if c.top_p < 1.0 {
+        let mut cum = 0f32;
+        for (i, &v) in p.iter().enumerate() {
+            cum += v / total;
+            if cum >= c.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    top.iter().zip(&p).take(keep).map(|(e, &w)| (e.1, w)).collect()
+}
+
+/// One draw from weighted candidates, skipping `skip` (a rejected draft token) if given.
+fn draw(cands: &[(u32, f32)], skip: Option<u32>, rng: &mut Rng) -> u32 {
+    let z: f32 = cands.iter().filter(|e| Some(e.0) != skip).map(|e| e.1).sum();
+    let r = rng.uniform() * z;
+    let mut cum = 0f32;
+    let mut last = cands[0].0;
+    for &(t, w) in cands {
+        if Some(t) == skip || w <= 0.0 {
+            continue;
+        }
+        cum += w;
+        last = t;
+        if cum > r {
+            return t;
+        }
+    }
+    last
+}
+
+fn sample_top(l: &[f32], c: &SampleCfg, rng: &mut Rng) -> u32 {
+    draw(&top_candidates(l, c), None, rng)
+}
+
 /// Next token from `logits` given history `hist` (the tokens before the position being predicted).
 fn pick(logits: &[f32], argmax: u32, hist: &[u32], c: &SampleCfg, rng: &mut Rng) -> u32 {
     if c.temp <= 0.0 {
         greedy_pick(logits, argmax, hist, c)
+    } else if c.top_k > 0 && c.top_k < logits.len() {
+        match adjust(logits, hist, c) {
+            Some(l) => sample_top(&l, c, rng),
+            None => sample_top(logits, c, rng),
+        }
     } else {
         sample_from(&probs_h(logits, hist, c), rng)
     }
@@ -302,12 +370,22 @@ pub fn generate_constrained(
     let mdl: &crate::model::Model = s.m;
     let cfg = &mdl.cfg;
     let t0 = Instant::now();
-    for _ in 0..n {
+    for step in 0..n {
         let lg = s.sync(&seq, 1);
         // greedy without repetition controls only needs the best allowed token; else up to 64 for sampling
         let need = if c.temp <= 0.0 && !c.penalties() { 1 } else { 64 };
         let tok = match constraint.as_ref().and_then(|k| k.mask_n(lg.last(), need)) {
             Some((masked, best)) => pick(&masked, best, &seq, c, &mut rng),
+            None if step == 0 && c.no_empty => {
+                let mut l = lg.last().to_vec();
+                for (t, v) in l.iter_mut().enumerate() {
+                    if cfg.is_eos(t as u32) {
+                        *v = f32::NEG_INFINITY;
+                    }
+                }
+                let best = argmax(&l);
+                pick(&l, best, &seq, c, &mut rng)
+            }
             None => pick(lg.last(), lg.argmax[0], &seq, c, &mut rng),
         };
         if let Some(k) = constraint.as_mut() {
@@ -318,6 +396,181 @@ pub fn generate_constrained(
         st.gen_tokens += 1;
         if !more || cfg.is_eos(tok) {
             break;
+        }
+    }
+    st.gen_s = t0.elapsed().as_secs_f64();
+    (seq[prompt.len()..].to_vec(), st)
+}
+
+/// Speculative decoding without a second model ("prompt lookup"): the draft is whatever followed the last time the current
+/// last tokens occurred in the prompt or the output so far, checked together in one batch (the weights are read once for
+/// the whole batch, which is where decoding is bound). Acceptance keeps the output distribution exactly: greedy takes a
+/// draft token only if it is the argmax; sampling takes token d with probability p(d) (the draft is a single guess), else
+/// draws from p without d. Needs top-k sampling (or greedy), no repetition penalties and no grammar; otherwise it is plain
+/// generation. `k_max` = longest draft.
+pub fn generate_ngram(s: &mut Session, prompt: &[u32], n: usize, c: &SampleCfg, k_max: usize, on_token: &mut dyn FnMut(u32) -> bool) -> (Vec<u32>, GenStats) {
+    generate_spec(s, prompt, n, c, k_max, false, on_token)
+}
+
+/// `generate_ngram`, optionally with the backend's multi-token-prediction drafter (`Backend::mtp_draft`) as a second source
+/// of drafts: used where the text gives no good match, so a repeat is taken from the text and everything else is
+/// guessed by the drafter.
+pub fn generate_spec(s: &mut Session, prompt: &[u32], n: usize, c: &SampleCfg, k_max: usize, use_mtp: bool, on_token: &mut dyn FnMut(u32) -> bool) -> (Vec<u32>, GenStats) {
+    assert!(!prompt.is_empty());
+    let greedy = c.temp <= 0.0;
+    if c.penalties() || (!greedy && !(c.top_k > 0 && c.top_k < s.m.cfg.vocab)) || k_max == 0 {
+        return generate_constrained(s, prompt, n, c, None, on_token);
+    }
+    let mut st = GenStats { prompt_tokens: prompt.len() - 1, ..Default::default() };
+    if use_mtp {
+        s.be.set_want_hidden(true);
+    }
+    st.prompt_s = prefill(s, prompt);
+    let mut rng = Rng::new(c.seed);
+    let mut seq = prompt.to_vec();
+    let mut hid: Vec<f32> = Vec::new(); // the target's final hidden state where the newest token was predicted
+    let eos = |t: u32| s.m.cfg.is_eos(t);
+    // where each 3-gram (then 2-gram) last ended, over the tokens before the last one
+    let mut tri: std::collections::HashMap<[u32; 3], usize> = std::collections::HashMap::new();
+    let mut bi: std::collections::HashMap<[u32; 2], usize> = std::collections::HashMap::new();
+    let mut indexed = 0usize; // grams ending before this position are in
+    // how sure the drafter must be of the first token, and of each later one, to be trusted (TRIT_MTP_TAU, TRIT_MTP_TAU2)
+    let env_f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (tau, tau2) = (env_f("TRIT_MTP_TAU", 0.8), env_f("TRIT_MTP_TAU2", 0.8));
+    // drafts that keep missing cost a verification each: per kind of match (3-gram, 2-gram), the recent number of accepted
+    // tokens per draft; below the bar the kind rests, with an occasional probe so that it can recover
+    // (the rest doubles each time a probe misses, up to 64 steps)
+    let (mut recent, mut rested, mut rest_for) = ([1.0f32, 0.5, 1.0], [0usize; 3], [6usize; 3]);
+    let t0 = Instant::now();
+    let mut gen = 0usize;
+    'outer: while gen < n {
+        // index the grams that end before the last token
+        while indexed + 1 < seq.len() {
+            if indexed >= 2 {
+                tri.insert([seq[indexed - 2], seq[indexed - 1], seq[indexed]], indexed);
+            }
+            if indexed >= 1 {
+                bi.insert([seq[indexed - 1], seq[indexed]], indexed);
+            }
+            indexed += 1;
+        }
+        let end = seq.len();
+        let found = if end >= 3 { tri.get(&[seq[end - 3], seq[end - 2], seq[end - 1]]).copied() } else { None }
+            .map(|j| (j, k_max, 0))
+            .or_else(|| if end >= 2 { bi.get(&[seq[end - 2], seq[end - 1]]).map(|&j| (j, k_max.min(3), 1)) } else { None });
+        let mut kind = 0;
+        // a source may rest after misses (see `recent`); it is tried again now and then
+        fn ready(kd: usize, recent: &mut [f32; 3], rested: &mut [usize; 3], rest_for: &[usize; 3]) -> bool {
+            rested[kd] += (recent[kd] < 0.3) as usize;
+            if recent[kd] < 0.3 && rested[kd] < rest_for[kd] {
+                return false;
+            }
+            if recent[kd] < 0.3 {
+                (rested[kd], recent[kd]) = (0, 0.4); // probe
+            }
+            true
+        }
+        let mut drafts: Vec<u32> = Vec::new();
+        if gen > 0 {
+            // order: a 3-gram repeat from the text, then the drafter, then a 2-gram repeat
+            if let Some((j, k, 0)) = found {
+                if ready(0, &mut recent, &mut rested, &rest_for) {
+                    kind = 0;
+                    drafts = seq[j + 1..(j + 1 + k.min(n - gen)).min(end)].to_vec();
+                }
+            }
+            if drafts.is_empty() && use_mtp && !hid.is_empty() && ready(2, &mut recent, &mut rested, &rest_for) {
+                // the drafter's chain stops at the first token it is not sure of; an empty chain counts as a miss, so
+                // that on text where it is rarely sure it is asked less and less often
+                match s.be.mtp_draft(s.m, &s.kv, seq[end - 1], end - 1, &hid, k_max.min(n - gen), (tau, tau2)) {
+                    Some(d) if !d.is_empty() => {
+                        kind = 2;
+                        drafts = d.iter().map(|e| e.0).collect();
+                    }
+                    Some(_) => {
+                        recent[2] *= 0.7;
+                        rest_for[2] = (rest_for[2] * 2).min(64);
+                    }
+                    None => {}
+                }
+            }
+            if drafts.is_empty() {
+                if let Some((j, k, 1)) = found {
+                    if ready(1, &mut recent, &mut rested, &rest_for) {
+                        kind = 1;
+                        drafts = seq[j + 1..(j + 1 + k.min(n - gen)).min(end)].to_vec();
+                    }
+                }
+            }
+        }
+        let mdl: &crate::model::Model = s.m;
+        let mut new: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
+        if drafts.is_empty() {
+            let lg = s.sync(&seq, 1);
+            let tok = if gen == 0 && c.no_empty {
+                let mut l = lg.last().to_vec();
+                for (t, v) in l.iter_mut().enumerate() {
+                    if mdl.cfg.is_eos(t as u32) {
+                        *v = f32::NEG_INFINITY;
+                    }
+                }
+                pick(&l, argmax(&l), &seq, c, &mut rng)
+            } else {
+                pick(lg.last(), lg.argmax[0], &seq, c, &mut rng)
+            };
+            new.push(tok);
+            if use_mtp {
+                hid = lg.hidden.clone();
+            }
+        } else {
+            let k = drafts.len();
+            let mut dseq = seq.clone();
+            dseq.extend_from_slice(&drafts);
+            let lg = s.sync(&dseq, k + 1);
+            st.rounds += 1;
+            st.drafted += k;
+            let mut all = true;
+            for (i, &d) in drafts.iter().enumerate() {
+                if greedy {
+                    let t = lg.argmax[i];
+                    new.push(t);
+                    if t != d {
+                        all = false;
+                        break;
+                    }
+                } else {
+                    let cands = top_candidates(lg.row(i), c);
+                    let z: f32 = cands.iter().map(|e| e.1).sum();
+                    let pd = cands.iter().find(|e| e.0 == d).map_or(0.0, |e| e.1 / z);
+                    if rng.uniform() < pd {
+                        new.push(d);
+                    } else {
+                        new.push(draw(&cands, Some(d), &mut rng));
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            let got = new.len() - (!all) as usize;
+            st.accepted += got;
+            recent[kind] = 0.7 * recent[kind] + 0.3 * got as f32;
+            rest_for[kind] = if got > 0 { 6 } else { (rest_for[kind] * 2).min(64) };
+            if all {
+                new.push(pick(lg.row(k), lg.argmax[k], &dseq, c, &mut rng));
+            }
+            if use_mtp {
+                // the hidden state at the position that produced the newest token: row `got` of the batch
+                let dm = lg.hidden.len() / (k + 1).max(1);
+                hid = lg.hidden.get(got * dm..(got + 1) * dm).map_or_else(Vec::new, |r| r.to_vec());
+            }
+        }
+        for &t in &new {
+            seq.push(t);
+            gen += 1;
+            st.gen_tokens += 1;
+            if !on_token(t) || eos(t) || gen >= n {
+                break 'outer;
+            }
         }
     }
     st.gen_s = t0.elapsed().as_secs_f64();

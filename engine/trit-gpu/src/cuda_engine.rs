@@ -16,9 +16,20 @@ use trit::model::{Backend, Config, Head, HeadMode, KvCache, Linear, Logits, Mode
 
 #[path = "cuda_g4.rs"]
 mod g4;
+#[path = "cuda_eg2.rs"]
+mod eg2;
+pub use eg2::Eg2Cuda;
+#[path = "cuda_eg2_media.rs"]
+mod eg2_media;
+pub use eg2_media::TowersCuda;
 
 fn e<E: std::fmt::Debug>(x: E) -> String {
     format!("{x:?}")
+}
+
+/// Opt-in switch for the Qwen forward: `TRIT_ATTN=shared` uses `cuda_ops::span_attention` (no CUDA graph).
+fn shared_attention() -> bool {
+    std::env::var("TRIT_ATTN").is_ok_and(|v| v == "shared")
 }
 
 pub enum DLin {
@@ -32,6 +43,13 @@ impl DLin {
             DLin::G2(m) => m.rows,
             DLin::Q8(m) => m.rows,
             DLin::Q4(m) => m.rows,
+        }
+    }
+    fn cols(&self) -> usize {
+        match self {
+            DLin::G2(m) => m.cols,
+            DLin::Q8(m) => m.cols,
+            DLin::Q4(m) => m.cols,
         }
     }
     /// activation group size and P16 permutation
@@ -96,6 +114,11 @@ struct State {
     gen: u64,
     g4: HashMap<usize, g4::G4Dev>,
     g4kv: HashMap<(usize, usize), g4::G4Kv>,
+    /// the multi-token-prediction drafter, once loaded
+    mtp: Option<g4::Mtp>,
+    /// CUDA graphs of the position-independent parts of a decode token's layers (cuda_g4.rs), and the keys that ran once
+    g4graphs: HashMap<(usize, usize, u8, usize, usize), cudarc::driver::CudaGraph>,
+    g4warm: std::collections::HashSet<(usize, usize, u8, usize, usize)>,
 }
 
 pub struct CudaEngine {
@@ -103,6 +126,8 @@ pub struct CudaEngine {
     st: Mutex<State>,
     /// host matmul for the f32 linears (gemma4's small per-layer-input projections) and the host-side pool
     cpu: trit::cpu::CpuBackend,
+    /// return the final hidden states with the logits (for the multi-token-prediction drafter)
+    want_hidden: std::sync::atomic::AtomicBool,
 }
 // SAFETY: all device work is serialized through the Mutex; cudarc binds the context per call.
 unsafe impl Sync for CudaEngine {}
@@ -114,7 +139,7 @@ impl CudaEngine {
     }
 
     pub fn with_threads(threads: usize) -> Result<CudaEngine, String> {
-        Ok(CudaEngine { g: Cuda::new(crate::backend::gpu_ordinal())?, st: Mutex::new(State::default()), cpu: trit::cpu::CpuBackend::new(threads) })
+        Ok(CudaEngine { g: Cuda::new(crate::backend::gpu_ordinal())?, st: Mutex::new(State::default()), cpu: trit::cpu::CpuBackend::new(threads), want_hidden: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn upload_lin(&self, ws: &[&Linear]) -> Result<DLin, String> {
@@ -343,7 +368,14 @@ impl CudaEngine {
                 unsafe { b.launch(lc) }.map_err(e)?;
             }
             let ko = l.o.act();
-            if smem as usize + 2200 > 48 * 1024 {
+            if shared_attention() {
+                // TRIT_ATTN=shared: the model-independent attention of cuda_ops, then quantize
+                let lo = g.upload(&vec![0i32; n])?;
+                let hi = g.upload(&(0..n).map(|t| (pos0 + t + 1) as i32).collect::<Vec<_>>())?;
+                crate::cuda_ops::span_attention(g, &sc.q, &dkv.k[li], &dkv.v[li], &lo, &hi, c.n_head, c.n_kv, hd, scale, n, &mut sc.att)?;
+                let a = sc.acts.get_mut(&(qd, ko.0)).unwrap();
+                g.quantize(&sc.att, n, a, ko.1)?;
+            } else if smem as usize + 2200 > 48 * 1024 {
                 // long context: the streaming kernel (no score buffer), then quantize
                 let (nh, nkv, hdi, p0, window, nr) = (c.n_head as i32, c.n_kv as i32, hd as i32, pos0 as i32, 0i32, n as i32);
                 let ways = ATTN_SPLIT;
@@ -434,7 +466,7 @@ impl CudaEngine {
             g.stream.memcpy_htod(&sn, &mut sc.sn.slice_mut(0..sn.len())).map_err(e)?;
             g.stream.memcpy_htod(&[pos0 as i32], &mut sc.pos0).map_err(e)?;
         }
-        let use_graph = std::env::var("TRIT_CUDA_GRAPH").map_or(true, |v| v != "0") && dkv.cap * 4 + 2200 <= 48 * 1024;
+        let use_graph = !shared_attention() && std::env::var("TRIT_CUDA_GRAPH").map_or(true, |v| v != "0") && dkv.cap * 4 + 2200 <= 48 * 1024;
         let mtag = match mode {
             HeadMode::Q8 => 0u8,
             HeadMode::TwoStage(k) => k as u8,
@@ -462,17 +494,26 @@ impl CudaEngine {
         let nl = n - from;
         if nl == 0 {
             g.sync()?; // callers time prefill calls
-            return Ok(Logits { vocab: c.vocab, data: Vec::new(), argmax: Vec::new() });
+            return Ok(Logits { vocab: c.vocab, data: Vec::new(), argmax: Vec::new(), hidden: Vec::new() });
         }
         let sc = dm.sc.as_ref().unwrap();
         let mut data = vec![0f32; nl * c.vocab];
         g.stream.memcpy_dtoh(&sc.logits.slice(0..nl * c.vocab), &mut data).map_err(e)?;
         let ids = g.download(if two { &sc.topk.out_i } else { &sc.topk.sel_i })?;
-        Ok(Logits { vocab: c.vocab, data, argmax: (0..nl).map(|t| ids[t * 64] as u32).collect() })
+        Ok(Logits { vocab: c.vocab, data, argmax: (0..nl).map(|t| ids[t * 64] as u32).collect(), hidden: Vec::new() })
     }
 }
 
 impl Backend for CudaEngine {
+    fn load_mtp(&self, dir: &str) -> Result<(), String> {
+        self.g4_load_mtp(dir)
+    }
+    fn mtp_draft(&self, m: &Model, kv: &KvCache, last: u32, ctx: usize, hidden: &[f32], k: usize, min_conf: (f32, f32)) -> Option<Vec<(u32, f32)>> {
+        self.g4_mtp_draft(m, kv, last, ctx, hidden, k, min_conf)
+    }
+    fn set_want_hidden(&self, on: bool) {
+        self.want_hidden.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
     fn name(&self) -> String {
         format!("cuda ({}, cc {}.{}, Tensor Cores {})", self.g.name, self.g.cc.0, self.g.cc.1, self.g.tensor_cores)
     }

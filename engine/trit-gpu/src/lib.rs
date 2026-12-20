@@ -15,6 +15,8 @@ pub mod wg;
 pub mod backend;
 #[cfg(feature = "cuda")]
 pub mod cuda_engine;
+#[cfg(feature = "cuda")]
+pub mod cuda_ops;
 #[cfg(feature = "wgpu")]
 pub mod wg_engine;
 pub mod synth;

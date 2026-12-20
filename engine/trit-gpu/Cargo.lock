@@ -1337,6 +1337,8 @@ dependencies = [
  "bytemuck",
  "cudarc",
  "pollster",
+ "serde",
+ "serde_json",
  "tokenizers",
  "trit-rs",
  "wgpu",

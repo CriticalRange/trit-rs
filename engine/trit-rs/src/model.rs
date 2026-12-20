@@ -244,16 +244,22 @@ pub struct KvCache {
     pub v: Vec<Vec<f32>>,
     /// expected final length (prompt + tokens to generate, 0 = unknown): a device backend sizes its cache once
     pub reserve: usize,
+    /// shortest length the cache can be rolled back to (a device backend that drops old sliding-window keys sets
+    /// it); a shorter rollback has to start from 0
+    pub floor: usize,
 }
 impl KvCache {
     pub fn new(cfg: &Config) -> KvCache {
         let dims = (0..cfg.n_layer).map(|l| cfg.layer_kv_dim(l)).collect();
-        KvCache { len: 0, kv_dim: cfg.kv_dim(), dims, k: vec![Vec::new(); cfg.n_layer], v: vec![Vec::new(); cfg.n_layer], reserve: 0 }
+        KvCache { len: 0, kv_dim: cfg.kv_dim(), dims, k: vec![Vec::new(); cfg.n_layer], v: vec![Vec::new(); cfg.n_layer], reserve: 0, floor: 0 }
     }
     /// Drop positions >= n (rollback after rejected speculative tokens).
     pub fn truncate(&mut self, n: usize) {
-        assert!(n <= self.len);
+        assert!(n <= self.len && (n == 0 || n >= self.floor));
         self.len = n;
+        if n == 0 {
+            self.floor = 0;
+        }
         for ((k, v), &dd) in self.k.iter_mut().zip(self.v.iter_mut()).zip(&self.dims) {
             k.truncate(n * dd);
             v.truncate(n * dd);
@@ -277,6 +283,9 @@ pub struct Logits {
     pub vocab: usize,
     pub data: Vec<f32>,
     pub argmax: Vec<u32>,
+    /// final (normed) hidden states of the same rows, (n - from) x d_model: only when the backend was asked for them
+    /// (`Backend::set_want_hidden`), else empty
+    pub hidden: Vec<f32>,
 }
 impl Logits {
     pub fn rows(&self) -> usize {
@@ -311,6 +320,19 @@ pub trait Backend: Sync {
     /// Process `tokens` at positions kv.len.. (appending to the KV cache); logits for tokens[from..].
     fn forward_batch(&self, m: &Model, kv: &mut KvCache, tokens: &[u32], from: usize, mode: HeadMode) -> Logits {
         forward_generic(self, m, kv, tokens, from, mode)
+    }
+    /// Return the final hidden states with the logits (see `Logits::hidden`).
+    fn set_want_hidden(&self, _on: bool) {}
+    /// Load a multi-token-prediction drafter (Gemma 4 "assistant" model) from a directory holding its safetensors.
+    fn load_mtp(&self, _dir: &str) -> Result<(), String> {
+        Err("this backend has no multi-token-prediction drafter".into())
+    }
+    /// Draft up to `k` tokens after `last`, the newest token of the sequence, which sits at position `ctx` (positions
+    /// 0..ctx are in the cache, its own key-value entries are not), given the target's final hidden state at position
+    /// ctx - 1. Each draft comes with the drafter's own probability for it; the chain stops before the first token whose
+    /// probability is below `min_conf` (for the first token, for later ones). None when there is no drafter.
+    fn mtp_draft(&self, _m: &Model, _kv: &KvCache, _last: u32, _ctx: usize, _hidden: &[f32], _k: usize, _min_conf: (f32, f32)) -> Option<Vec<(u32, f32)>> {
+        None
     }
     /// CPU thread pool of the backend (used by the host-side parts of the gemma4 forward); None = default pool
     fn cpu_pool(&self) -> Option<Arc<crate::pool::Pool>> {
@@ -471,7 +493,7 @@ pub fn forward_generic<B: Backend + ?Sized>(be: &B, m: &Model, kv: &mut KvCache,
     kv.len = pos0 + n;
     let nl = n - from;
     if nl == 0 {
-        return Logits { vocab: c.vocab, data: Vec::new(), argmax: Vec::new() };
+        return Logits { vocab: c.vocab, data: Vec::new(), argmax: Vec::new(), hidden: Vec::new() };
     }
     let mut hf = vec![0f32; nl * d];
     for t in 0..nl {
@@ -481,7 +503,7 @@ pub fn forward_generic<B: Backend + ?Sized>(be: &B, m: &Model, kv: &mut KvCache,
     tm.lap(6);
     let argmax = be.head(&m.head, &hf, nl, mode, &mut data);
     tm.lap(5);
-    Logits { vocab: c.vocab, data, argmax }
+    Logits { vocab: c.vocab, data, argmax, hidden: Vec::new() }
 }
 
 /// A sequence being decoded by one model: the KV cache plus the tokens it holds.
@@ -511,13 +533,16 @@ impl<'a> Session<'a> {
             p = seq.len().saturating_sub(n_logits.max(1));
         }
         if p < self.toks.len() {
+            if p < self.kv.floor {
+                p = 0; // keys needed from there on are gone: read the sequence again
+            }
             self.kv.truncate(p);
             self.toks.truncate(p);
         }
         self.kv.reserve = self.kv.reserve.max(seq.len());
         let new = &seq[p..];
         assert!(!new.is_empty() || n_logits == 0);
-        let mut out = Logits { vocab: self.m.cfg.vocab, data: Vec::new(), argmax: Vec::new() };
+        let mut out = Logits { vocab: self.m.cfg.vocab, data: Vec::new(), argmax: Vec::new(), hidden: Vec::new() };
         let first_logit = new.len() - n_logits; // index within `new`
         let mut i = 0;
         while i < new.len() {
@@ -526,6 +551,7 @@ impl<'a> Session<'a> {
             let lg = self.be.forward_batch(self.m, &mut self.kv, &new[i..j], from, self.mode);
             out.data.extend_from_slice(&lg.data);
             out.argmax.extend_from_slice(&lg.argmax);
+            out.hidden.extend_from_slice(&lg.hidden);
             self.toks.extend_from_slice(&new[i..j]);
             i = j;
         }
