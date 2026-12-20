@@ -1,0 +1,44 @@
+[package]
+name = "trit-rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "trit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "head_bench"
+path = "src/bin/head_bench.rs"
+
+[[bin]]
+name = "had_bench"
+path = "src/bin/had_bench.rs"
+
+[[bin]]
+name = "trit-run"
+path = "src/bin/trit_run.rs"
+
+[[bin]]
+name = "trit-eval"
+path = "src/bin/trit_eval.rs"
+
+[dependencies]
+# HF tokenizer.json (gemma4 files embed it); pure-Rust regex backend, no C/C++ build (onig / esaxx off).
+# (Build artifacts go to a short target-dir, see .cargo/config.toml, so crates with build scripts link fine.)
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+
+[profile.test]
+opt-level = 3
+
+# empty workspace table: keeps cargo from picking up a stray Cargo.toml in a parent directory
+[workspace]

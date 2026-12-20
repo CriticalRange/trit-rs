@@ -1,0 +1,7 @@
+[build]
+# everything is built into ./build
+target-dir = "build"
+
+[target.x86_64-pc-windows-msvc]
+# no extra Visual C++ runtime needed to run the program
+rustflags = ["-C", "target-feature=+crt-static"]

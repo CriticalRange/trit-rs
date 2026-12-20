@@ -1,0 +1,48 @@
+[package]
+name = "trit-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "GPU backends (CUDA via NVRTC + driver API, wgpu/WGSL fallback) for Trit's packed ternary model"
+
+[lib]
+name = "trit_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpu_bench"
+path = "src/bin/gpu_bench.rs"
+
+[[bin]]
+name = "trit-gpu"
+path = "src/bin/trit_gpu.rs"
+
+[[bin]]
+name = "trit-serve"
+path = "src/bin/trit_serve.rs"
+
+[[bin]]
+name = "g4check"
+path = "src/bin/g4check.rs"
+
+[features]
+default = ["cuda", "wgpu"]
+cuda = ["dep:cudarc"]
+wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+trit-rs = { path = "../trit-rs" }
+# the same crate trit-rs already uses for Gemma (server: one loaded tokenizer)
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12090"] }
+wgpu = { version = "31", optional = true }
+pollster = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+
+[profile.test]
+opt-level = 3
+
+# empty workspace table: keeps cargo from picking up a stray Cargo.toml in a parent directory
+[workspace]

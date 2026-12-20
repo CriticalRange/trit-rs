@@ -1,0 +1,79 @@
+# Trit: run Gemma 4 on a small GPU
+
+A small engine (Rust + CUDA) that runs **Gemma 4 E2B** from a single `.trit` file. It fits comfortably on a 4 GB laptop GPU.
+
+## Quick start (Windows)
+
+You need: Windows 10/11 (64-bit), an NVIDIA GPU with a recent driver (without one it runs on the CPU, much slower),
+and the model file `gemma-4-e2b-qat-mobile.trit` (about 2 GB; get it from whoever shared this project with you).
+
+1. **Get the project:** green **Code** button on GitHub, then **Download ZIP**, and unzip it.
+2. **Double-click `setup.bat`.** It checks for Rust and the Microsoft C++ Build Tools and tells you what to install if
+   something is missing. It downloads NVIDIA's runtime compiler (into the `nvrtc` folder) and builds the program.
+3. **Copy the `.trit` file into the `models` folder.**
+4. **Double-click `chat.bat`** and start typing. `/new` starts a new conversation, `/exit` quits.
+
+Windows may warn about downloaded `.bat` files. Read them first if you like; they are only a few lines.
+
+### Running `trit-gpu` directly
+
+```powershell
+.\build\release\trit-gpu.exe
+```
+
+With no options it finds the `.trit` file and opens the chat. One-off question:
+
+```powershell
+.\build\release\trit-gpu.exe --model models\gemma-4-e2b-qat-mobile.trit --chat --prompt "What is the capital of France?" -n 200
+```
+
+## Normal model vs. Trit
+
+|                                   | Normal Gemma 4 E2B (full precision, run with llama.cpp) | Trit (`gemma-4-e2b-qat-mobile.trit`) |
+|-----------------------------------|:---:|:---:|
+| File size                         | 9.31 GB | **2.04 GB** |
+| Short chat test (24 checkable questions) | 23 / 24 | 22 / 24 |
+| Writing speed (tokens per second) | about 18 (only partly on the GPU) | **about 74** |
+| Fits fully in a 4 GB GPU          | no | **yes** (about 2 GB even with a 30,000-token prompt) |
+
+Measured on one laptop (RTX 3050 Laptop 4 GB, i7-13620H), one run each, with two different programs, so treat the
+speed figures as rough. A token is about three quarters of a word. The two misses of the Trit file were answers cut
+off by the test's length limit. 24 questions is a small test: expect a small model, with a small model's mistakes.
+
+### What is inside the `.trit` file
+
+The weights are Google's official **quantization-aware trained "mobile" Gemma 4 E2B** (a mix of 2-bit, 4-bit and
+8-bit numbers instead of 16-bit), repacked without changing them into the `.trit` format. Despite the project's name,
+this file is **not ternary (1.58-bit)**: our own ternary conversions lost too much quality.
+
+## API server (for other apps)
+
+```powershell
+$env:TRIT_API_KEY = "choose-your-own-secret"
+```
+
+```powershell
+.\serve.ps1 models\gemma-4-e2b-qat-mobile.trit
+```
+
+OpenAI-compatible: `http://127.0.0.1:8080/v1/chat/completions` (with or without streaming), `/v1/models`, `/health`.
+
+```powershell
+curl.exe http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer choose-your-own-secret" -H "Content-Type: application/json" -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'
+```
+
+It only listens on your own computer unless you add `-listen 0.0.0.0`. It uses plain HTTP, so on a network the key and
+text are not encrypted. Text containing `<|turn>` is read as a chat control marker: remove it from untrusted input.
+One request is answered at a time; no tools or images.
+
+## Problems
+
+- **It says it runs on `cpu`:** update the NVIDIA driver, delete the `nvrtc` folder and run `setup.bat` again.
+- **"No model file found":** the `.trit` file must be in the `models` folder (or drag it onto `chat.bat`).
+
+## Credits
+
+- Gemma 4 by Google, released under the [Apache 2.0 license](https://ai.google.dev/gemma/apache_2). The `.trit` file is a
+  repackaged copy of [google/gemma-4-E2B-it-qat-mobile-transformers](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers).
+- The GPU attention kernel was written with [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) as a reference.
+- NVIDIA NVRTC is downloaded from NVIDIA's package by `setup.ps1` and is covered by NVIDIA's license.
