@@ -52,6 +52,13 @@ Measured on one laptop (RTX 3050 Laptop 4 GB, i7-13620H), one run each, with two
 speed figures as rough. `tok/s` = tokens per second; a token is about three quarters of a word. The two misses of the Trit file were answers cut
 off by the test's length limit. 24 questions is a small test: expect a small model, with a small model's mistakes.
 
+### Bigger model: E4B
+
+The engine also runs `gemma-4-e4b-qat-mobile.trit` (3.02 GB, from Google's E4B mobile model): put it in `models` or pass
+it with `--model`. On the same laptop it passed 23 / 24 of the chat test at about 39 tok/s, using about 2.3 GB of GPU
+memory when loaded, with room for roughly 16,000 tokens of context on a 4 GB card. If both `.trit` files are in
+`models`, the first by name is picked (E2B).
+
 ### What is inside the `.trit` file
 
 The weights are Google's official **quantization-aware trained "mobile" Gemma 4 E2B** (a mix of 2-bit, 4-bit and

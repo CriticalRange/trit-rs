@@ -90,8 +90,8 @@ pub enum PleKind {
     F32(u64),
     Bf16(u64),
     F16(u64),
-    /// QAT int4, one f32 scale per (row, layer block of cols / blocks values)
-    Qat4 { w: u64, scale: u64, blocks: usize },
+    /// QAT int2 / int4, one f32 scale per (row, layer block of cols / blocks values)
+    Qat { w: u64, scale: u64, blocks: usize, bits: usize },
 }
 /// The Per-Layer-Embedding table (vocab x L*P), read row by row from the file (OS page cache = system RAM).
 pub struct PleTable {
@@ -145,15 +145,17 @@ impl PleTable {
                     }
                 }
             }
-            PleKind::Qat4 { w, scale, blocks } => {
-                let mut q = vec![0u8; c / 2];
+            PleKind::Qat { w, scale, blocks, bits } => {
+                let per = 8 / bits; // values per byte, the first one in the low bits
+                let mut q = vec![0u8; c / per];
                 let mut sb = vec![0u8; blocks * 4];
-                read_at(&self.file, w + (id * c / 2) as u64, &mut q)?;
+                read_at(&self.file, w + (id * c / per) as u64, &mut q)?;
                 read_at(&self.file, scale + (id * blocks * 4) as u64, &mut sb)?;
                 let sc = f32s(&sb);
                 let bl = c / blocks;
                 for (j, o) in out.iter_mut().enumerate() {
-                    *o = (((q[j / 2] >> (4 * (j & 1))) & 15) as f32 - 8.0) * sc[j / bl];
+                    let v = (q[j / per] >> (bits * (j % per))) as u32 & ((1u32 << bits) - 1);
+                    *o = (v as i32 - (1 << (bits - 1))) as f32 * sc[j / bl];
                 }
             }
             PleKind::F32(off) => {
@@ -179,7 +181,7 @@ impl PleTable {
             PleKind::F32(_) => "f32",
             PleKind::Bf16(_) => "bf16",
             PleKind::F16(_) => "f16",
-            PleKind::Qat4 { .. } => "qat4",
+            PleKind::Qat { bits, .. } => if bits == 2 { "qat2" } else { "qat4" },
         }
     }
 }
@@ -510,10 +512,11 @@ pub fn load(mut tf: TritFile) -> Res<Model> {
         "qat" => {
             let t = tf.tensor(pname).unwrap();
             let blocks = t.at("blocks").usize();
-            if t.at("bits").usize() != 4 || blocks != nl {
-                return Err(format!("{pname}: expected int4 with {nl} blocks"));
+            let bits = t.at("bits").usize();
+            if !matches!(bits, 2 | 4) || blocks != nl {
+                return Err(format!("{pname}: expected int2 or int4 with {nl} blocks"));
             }
-            PleKind::Qat4 { w: tf.array_loc(pname, "w")?.0, scale: tf.array_loc(pname, "scale")?.0, blocks }
+            PleKind::Qat { w: tf.array_loc(pname, "w")?.0, scale: tf.array_loc(pname, "scale")?.0, blocks, bits }
         }
         t => return Err(format!("{pname}: unsupported type {t}")),
     };
@@ -619,11 +622,12 @@ impl G4 {
             format!("mixed2 body {:.1} MB", self.body_bytes() as f64 / 1e6)
         };
         format!(
-            "{}: gemma4 {} layers d={} heads {}/1 hd={}/{} ff={}..{} vocab={} | {} KV-shared, window {} | {}, PLE proj {:.1} MB, PLE table {} {}x{} (read from file), head {}{} softcap {:?} | hadamard {}",
+            "{}: gemma4 {} layers d={} heads {}/{} hd={}/{} ff={}..{} vocab={} | {} KV-shared, window {} | {}, PLE proj {:.1} MB, PLE table {} {}x{} (read from file), head {}{} softcap {:?} | hadamard {}",
             m.name,
             self.nl,
             self.d,
             self.nh,
+            self.layers.first().map_or(1, |l| l.nkv),
             self.rope_sliding.hd,
             self.rope_full.hd,
             self.layers.iter().map(|l| l.ff).min().unwrap_or(0),
