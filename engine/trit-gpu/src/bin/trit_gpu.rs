@@ -50,7 +50,7 @@ fn find_model(args: &[String]) -> Option<String> {
 }
 
 /// Interactive chat (Gemma files): keeps the conversation, and the KV cache holds what was already read.
-fn chat(be: &dyn Backend, m: &trit::model::Model, mode: HeadMode, batch: usize, n: usize, sc: &SampleCfg, system: Option<String>) {
+fn chat(be: &dyn Backend, m: &trit::model::Model, mode: HeadMode, batch: usize, n: usize, ctx: Option<usize>, sc: &SampleCfg, system: Option<String>) {
     let Some(json) = m.tokenizer_json.as_ref() else {
         eprintln!("Chat mode needs a Gemma .trit file (with a built-in tokenizer). Use --prompt \"...\" for this file.");
         std::process::exit(2);
@@ -85,7 +85,7 @@ fn chat(be: &dyn Backend, m: &trit::model::Model, mode: HeadMode, batch: usize, 
             _ => {}
         }
         history.push(("user".to_string(), line.to_string()));
-        let ids = match trit::tokenizer::gemma_chat_messages(&tok, m.bos, &history) {
+        let mut ids = match trit::tokenizer::gemma_chat_messages(&tok, m.bos, &history) {
             Ok(i) => i,
             Err(e) => {
                 println!("error: {e}");
@@ -93,6 +93,27 @@ fn chat(be: &dyn Backend, m: &trit::model::Model, mode: HeadMode, batch: usize, 
                 continue;
             }
         };
+        // --ctx: forget the oldest exchanges until the conversation leaves room for a reply
+        let mut n = n;
+        if let Some(ctx) = ctx {
+            let room = n.min(ctx / 4).max(1);
+            let mut forgot = false;
+            while ids.len() + room > ctx && history.len() > base.len() + 1 {
+                let end = (base.len() + 2).min(history.len() - 1);
+                history.drain(base.len()..end);
+                ids = trit::tokenizer::gemma_chat_messages(&tok, m.bos, &history).expect("chat template");
+                forgot = true;
+            }
+            if ids.len() >= ctx {
+                println!("That message does not fit in the context limit ({} of {ctx} tokens).", ids.len());
+                history.pop();
+                continue;
+            }
+            if forgot {
+                println!("(context limit: the oldest messages were forgotten)");
+            }
+            n = n.min(ctx - ids.len());
+        }
         session.kv.reserve = session.kv.reserve.max(ids.len() + n);
         print!("Gemma: ");
         std::io::stdout().flush().ok();
@@ -199,7 +220,8 @@ fn main() {
     if !["--prompt", "--prompt-file", "--ppl", "--bench", "--compare"].iter().any(|k| has(k)) {
         let n: usize = get("-n").map(|v| v.parse().unwrap()).unwrap_or(1024);
         let batch = get("--batch").and_then(|v| v.parse().ok()).unwrap_or(auto_batch);
-        return chat(be, &m, mode, batch, n, &SampleCfg::from_args(&get), get("--system"));
+        let limit = get("--ctx").map(|v| v.parse().unwrap());
+        return chat(be, &m, mode, batch, n, limit, &SampleCfg::from_args(&get), get("--system"));
     }
 
     if has("--compare") {

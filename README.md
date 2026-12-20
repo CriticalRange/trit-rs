@@ -27,17 +27,29 @@ With no options it finds the `.trit` file and opens the chat. One-off question:
 .\build\release\trit-gpu.exe --model models\gemma-4-e2b-qat-mobile.trit --chat --prompt "What is the capital of France?" -n 200
 ```
 
+### Context limit
+
+`--ctx` limits how many tokens a conversation can hold. Without it, it grows as far as GPU memory allows.
+
+```powershell
+.\build\release\trit-gpu.exe --ctx 16000
+```
+
+In the chat, the oldest messages are forgotten when the limit is reached; `-n` limits the length of one reply
+(default 1024). The API server takes the same option (`.\serve.ps1 models\model.trit --ctx 16000`) and refuses a
+prompt that is longer than the limit.
+
 ## Normal model vs. Trit
 
 |                                   | Normal Gemma 4 E2B (full precision, run with llama.cpp) | Trit (`gemma-4-e2b-qat-mobile.trit`) |
 |-----------------------------------|:---:|:---:|
 | File size                         | 9.31 GB | **2.04 GB** |
 | Short chat test (24 checkable questions) | 23 / 24 | 22 / 24 |
-| Writing speed (tokens per second) | about 18 (only partly on the GPU) | **about 74** |
+| Writing speed                     | about 18 tok/s (only partly on the GPU) | **about 74 tok/s** |
 | Fits fully in a 4 GB GPU          | no | **yes** (about 2 GB even with a 30,000-token prompt) |
 
 Measured on one laptop (RTX 3050 Laptop 4 GB, i7-13620H), one run each, with two different programs, so treat the
-speed figures as rough. A token is about three quarters of a word. The two misses of the Trit file were answers cut
+speed figures as rough. `tok/s` = tokens per second; a token is about three quarters of a word. The two misses of the Trit file were answers cut
 off by the test's length limit. 24 questions is a small test: expect a small model, with a small model's mistakes.
 
 ### What is inside the `.trit` file
