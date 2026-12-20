@@ -93,6 +93,103 @@ QATMV(qat_mv2, 2)
 QATMV(qat_mv4, 4)
 QATMV(qat_mv8, 8)
 
+// Prompt path without Tensor Cores (dp4a, sm_61+): qat_mv for T tokens per block, each weight word read once for all
+// of them (same activation layout and integers as qat_mv, so equal to it bit for bit). grid (rows / 32, ntok / T).
+template <int B, int T>
+__device__ __forceinline__ void qat_bmv(const uint4* __restrict__ w, const float* __restrict__ sc, int rows, int cols,
+                                        const uint4* __restrict__ xq, float s_in, float s_out, int ntok,
+                                        float* __restrict__ y) {
+    const int R = 4;
+    const int wpg = B / 2;  // uint4 words per 64 weights
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int r0 = warp * R;
+    if (r0 >= rows) return;
+    int ng = cols >> 6, t0 = blockIdx.y * T, nt = min(T, ntok - t0);
+    xq += (size_t)t0 * (cols >> 4);
+    int acc[T][R], sum[T];
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        sum[t] = 0;
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[t][r] = 0;
+    }
+    for (int g = lane; g < ng; g += 32) {
+        // the group's weights of R rows, decoded once into the 16 words that dp4a pairs with activation word i
+        u32 dw[R][16];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint4* wr = w + ((size_t)min(r0 + r, rows - 1) * ng + g) * wpg;
+            if (B == 2) {
+                uint4 v = __ldg(wr);
+                const u32 c[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int k = 0; k < 4; k++)
+#pragma unroll
+                    for (int m = 0; m < 4; m++) dw[r][4 * k + m] = (c[k] >> (2 * m)) & M2;
+            } else if (B == 4) {
+                uint4 v0 = __ldg(wr), v1 = __ldg(wr + 1);
+                const u32 c[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    dw[r][2 * k] = c[k] & M4;
+                    dw[r][2 * k + 1] = (c[k] >> 4) & M4;
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    uint4 v = __ldg(wr + k);
+                    dw[r][4 * k] = v.x;
+                    dw[r][4 * k + 1] = v.y;
+                    dw[r][4 * k + 2] = v.z;
+                    dw[r][4 * k + 3] = v.w;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            if (t >= nt) break;
+            uint4 x[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) x[k] = __ldg(xq + (size_t)t * (cols >> 4) + g * 4 + k);
+            const u32* xi = (const u32*)x;
+            if (B != 8) {
+#pragma unroll
+                for (int i = 0; i < 16; i++) sum[t] = dp4a(0x01010101u, xi[i], sum[t]);
+            }
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                int S = acc[t][r];
+#pragma unroll
+                for (int i = 0; i < 16; i++) S = dp4a(dw[r][i], xi[i], S);
+                acc[t][r] = S;
+            }
+        }
+    }
+    const int z = B == 2 ? 2 : (B == 4 ? 8 : 0);
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+        if (t >= nt) break;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            int S = warp_sum_i(acc[t][r] - z * sum[t]);
+            if (lane == 0 && r0 + r < rows) {
+                float v = s_in * sc[r0 + r] * (float)S;
+                if (s_out != 0.f) v = fminf(fmaxf(rintf(v / s_out), -128.f), 127.f) * s_out;
+                y[(size_t)(t0 + t) * rows + r0 + r] = v;
+            }
+        }
+    }
+}
+#define QATBMV(name, B)                                                                                             \
+    extern "C" __global__ void name(const uint4* w, const float* sc, int rows, int cols, const uint4* xq,          \
+                                    float s_in, float s_out, int ntok, float* y) {                                 \
+        qat_bmv<B, 16>(w, sc, rows, cols, xq, s_in, s_out, ntok, y);                                                \
+    }
+QATBMV(qat_bmv2, 2)
+QATBMV(qat_bmv4, 4)
+QATBMV(qat_bmv8, 8)
+
 // Prompt path: Y (ntok x rows) with Tensor Core INT8 mma.sync m16n8k32, each weight read once per 16 tokens. Weights
 // are widened in registers to signed int8 (int2: code - 2, int4: code - 8), activations are natural-order int8
 // (qat_quant with bits = 8), so the int32 sums are exact and the result equals qat_mv bit for bit.

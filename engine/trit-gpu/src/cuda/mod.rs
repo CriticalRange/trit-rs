@@ -93,6 +93,10 @@ pub struct Kernels {
     /// Tensor Core attention on the fp16 cache: [hd 128, 256, 512] x [1, 2 m-tiles] x [one buffer, two]
     pub fattn: [CudaFunction; 12],
     pub fattn_comb: CudaFunction,
+    /// attention without Tensor Cores (same blocks and chunks as fattn): hd 128, 256, 512 x [shared-memory tiles, direct (one tile of rows)]
+    pub attn_t: [CudaFunction; 6],
+    /// batched dp4a QAT product (no Tensor Cores): int2 / int4 / int8, 8 tokens per weight read
+    pub qat_bmv: [CudaFunction; 3],
     pub ple_finish: CudaFunction,
     pub softcap: CudaFunction,
     pub gelu_mul: CudaFunction,
@@ -272,6 +276,8 @@ impl Cuda {
             attn_h: f("g4_attn_h")?,
             fattn: [f("g4_fattn128_1")?, f("g4_fattn256_1")?, f("g4_fattn512_1")?, f("g4_fattn128_2")?, f("g4_fattn256_2")?, f("g4_fattn512_2")?, f("g4_fattn128_1p")?, f("g4_fattn256_1p")?, f("g4_fattn512_1p")?, f("g4_fattn128_2p")?, f("g4_fattn256_2p")?, f("g4_fattn512_2p")?],
             fattn_comb: f("g4_fattn_comb")?,
+            attn_t: [f("g4_attn_t128")?, f("g4_attn_t256")?, f("g4_attn_t512")?, f("g4_attn_d128")?, f("g4_attn_d256")?, f("g4_attn_d512")?],
+            qat_bmv: [f("qat_bmv2")?, f("qat_bmv4")?, f("qat_bmv8")?],
             ple_finish: f("g4_ple_finish")?,
             softcap: f("g4_softcap")?,
             gelu_mul: f("g4_gelu_mul")?,

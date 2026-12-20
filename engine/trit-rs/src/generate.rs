@@ -304,7 +304,9 @@ pub fn generate_constrained(
     let t0 = Instant::now();
     for _ in 0..n {
         let lg = s.sync(&seq, 1);
-        let tok = match constraint.as_ref().and_then(|k| k.mask(lg.last())) {
+        // greedy without repetition controls only needs the best allowed token; else up to 64 for sampling
+        let need = if c.temp <= 0.0 && !c.penalties() { 1 } else { 64 };
+        let tok = match constraint.as_ref().and_then(|k| k.mask_n(lg.last(), need)) {
             Some((masked, best)) => pick(&masked, best, &seq, c, &mut rng),
             None => pick(lg.last(), lg.argmax[0], &seq, c, &mut rng),
         };

@@ -1,9 +1,10 @@
 //! trit-serve: a small OpenAI-compatible HTTP API for Gemma `.trit` models.
 //!
 //!   trit-serve --model M.trit [--api-key K | env TRIT_API_KEY] [--host 127.0.0.1] [--port 8080]
-//!              [--backend auto|cuda|cpu] [--threads N] [--gpus 0] [--batch N] [--ctx N] [--max-tokens N]
+//!              [--backend auto|cuda|cpu] [--threads N] [--gpus 0] [--batch N] [--ctx N] [--max-tokens N] [--stream]
 //!
 //! GET /health (no key), GET /v1/models, POST /v1/chat/completions (stream and non-stream).
+//! `"stream"` in the request decides; `--stream` makes requests that do not say stream too.
 //! Thinking: `chat_template_kwargs: {"enable_thinking": true}`; the reasoning is returned in `reasoning_content`.
 //! Constrained output: `response_format` (json_object, json_schema), `guided_choice` (list of strings), `grammar` (GBNF).
 //! The model is loaded once; requests are queued and generated one at a time on the main thread, and the KV cache of
@@ -42,6 +43,7 @@ struct Job {
 }
 
 struct Shared {
+    stream: bool,
     key: String,
     model_id: String,
     queue: SyncSender<Job>,
@@ -211,7 +213,7 @@ fn grammar_of(j: &Json) -> Result<Option<Grammar>, String> {
     found.pop().map(|g| Grammar::parse(&g)).transpose()
 }
 
-fn chat_job(conn: TcpStream, body: &[u8]) -> Result<Job, (TcpStream, String)> {
+fn chat_job(conn: TcpStream, body: &[u8], stream_default: bool) -> Result<Job, (TcpStream, String)> {
     let parsed = (|| -> Result<_, String> {
         let j = parse_json(body)?;
         let num = |k: &str, lo: f64, hi: f64| -> Result<Option<f64>, String> {
@@ -257,7 +259,11 @@ fn chat_job(conn: TcpStream, body: &[u8]) -> Result<Job, (TcpStream, String)> {
             penalize_prompt: false,
             ..SampleCfg::default()
         };
-        let stream = matches!(j.get("stream"), Some(Json::Bool(true)));
+        // `"stream": true|false` decides; a request that says neither follows --stream
+        let stream = match j.get("stream") {
+            Some(Json::Bool(b)) => *b,
+            _ => stream_default,
+        };
         let think = match j.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")).or_else(|| j.get("enable_thinking")) {
             None | Some(Json::Null) => false,
             Some(Json::Bool(b)) => *b,
@@ -291,7 +297,7 @@ fn serve(mut c: TcpStream, sh: &Shared) {
             let b = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"trit\"}}]}}", esc(&sh.model_id));
             respond(&mut c, "200 OK", &b).ok();
         }
-        ("POST", "/v1/chat/completions") => match chat_job(c, &req.body) {
+        ("POST", "/v1/chat/completions") => match chat_job(c, &req.body, sh.stream) {
             Ok(job) => match sh.queue.try_send(job) {
                 Ok(()) => {}
                 Err(TrySendError::Full(mut j)) | Err(TrySendError::Disconnected(mut j)) => error(&mut j.conn, "503 Service Unavailable", "the request queue is full, retry later"),
@@ -306,6 +312,7 @@ fn serve(mut c: TcpStream, sh: &Shared) {
 struct Engine<'a> {
     session: Session<'a>,
     tokenizer: tokenizers::Tokenizer,
+    detok: Detok,
     model_id: String,
     ctx: Option<usize>,
     default_max: usize,
@@ -346,13 +353,13 @@ impl Engine<'_> {
         }
         // where the KV cache must end up: allocated once when --ctx is set
         self.session.kv.reserve = self.session.kv.reserve.max(self.ctx.unwrap_or(ids.len() + n));
-        let detok = Detok::for_model(m);
+        let detok = &self.detok;
         let channel = (self.tokenizer.token_to_id("<|channel>"), self.tokenizer.token_to_id("<channel|>"));
         let (mut utf8, mut text, mut sent, mut made, mut stopped, mut gone) = (Stream::default(), String::new(), 0usize, 0usize, false, false);
         // the reasoning channel: `<|channel>thought\n ... <channel|>`; its name line is not part of the text
         let (mut reasoning, mut inside, mut label) = (String::new(), false, false);
         let eos: Vec<u32> = (0..m.cfg.vocab as u32).filter(|&t| m.cfg.is_eos(t)).collect();
-        let detok_ref = &detok;
+        let detok_ref = detok;
         let mut constraint = job.grammar.take().map(|g| {
             let think = match channel {
                 (Some(o), Some(c)) if job.think => Some((o, c)),
@@ -491,7 +498,7 @@ fn main() {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let num = |k: &str| get(k).map(|v| v.parse::<usize>().unwrap_or_else(|_| panic!("bad value for {k}: {v}")));
     let Some(model_p) = get("--model") else {
-        eprintln!("usage: trit-serve --model M.trit [--api-key K] [--host 127.0.0.1] [--port 8080] [--backend auto] [--ctx N] [--max-tokens N] [--batch N] [--threads N] [--gpus 0]");
+        eprintln!("usage: trit-serve --model M.trit [--api-key K] [--host 127.0.0.1] [--port 8080] [--backend auto] [--ctx N] [--max-tokens N] [--stream] [--batch N] [--threads N] [--gpus 0]");
         std::process::exit(2);
     };
     if let Some(g) = get("--gpus") {
@@ -537,7 +544,7 @@ fn main() {
     }
 
     let (tx, rx) = sync_channel::<Job>(MAX_QUEUE);
-    let shared = Arc::new(Shared { key, model_id: model_id.clone(), queue: tx });
+    let shared = Arc::new(Shared { stream: std::env::args().any(|a| a == "--stream"), key, model_id: model_id.clone(), queue: tx });
     std::thread::spawn(move || {
         let open = Arc::new(AtomicUsize::new(0));
         for conn in listener.incoming().flatten() {
@@ -553,7 +560,7 @@ fn main() {
         }
     });
 
-    let mut engine = Engine { session, tokenizer, model_id, ctx, default_max: num("--max-tokens").unwrap_or(1024), served: 0 };
+    let mut engine = Engine { session, tokenizer, detok: Detok::for_model(&m), model_id, ctx, default_max: num("--max-tokens").unwrap_or(1024), served: 0 };
     for job in rx {
         engine.run(job);
     }

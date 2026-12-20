@@ -100,6 +100,8 @@ $env:TRIT_API_KEY = "choose-your-own-secret"
 ```
 
 OpenAI-compatible: `http://127.0.0.1:8080/v1/chat/completions` (with or without streaming), `/v1/models`, `/health`.
+A request with `"stream": true` or `false` gets what it asks for. To stream also when a request says neither, start the
+server with `--stream`: `.\serve.ps1 models\gemma-4-e2b-qat-mobile.trit --stream`.
 
 ```powershell
 curl.exe http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer choose-your-own-secret" -H "Content-Type: application/json" -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'

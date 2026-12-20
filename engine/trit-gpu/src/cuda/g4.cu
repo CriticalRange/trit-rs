@@ -217,6 +217,191 @@ __device__ __forceinline__ void attn_warp(const float* __restrict__ q, const T* 
 G4ATTN(g4_attn, float)   // f32 cache (Qwen engine)
 G4ATTN(g4_attn_h, u16)   // fp16 cache (gemma4 engine without Tensor Cores / other head sizes)
 
+// Attention without Tensor Cores (any sm_61+), fp16 cache, f32 math; the same blocks, chunks and outputs as g4_fattn
+// (16 query rows of one KV head per block, chunk partials merged by g4_fattn_comb, absolute tiles of 32 keys and chunks, at_chunk_start), so a
+// token's result does not depend on the batch. Warp = 2 rows: every key and value read serves both, lane = 4
+// dims per 128 for the products; the 32 partial dots of a tile are reduce-scattered across the lanes (31 shuffles
+// per row instead of 5 per key), so lane = key for the softmax. No shared memory. grid (nkv * tiles, chunks), 256.
+// key chunks (absolute positions): 64 keys up to position 1024 (short contexts: decode, one tile of rows, still
+// spreads over several blocks), then 128 (long prompts: fewer partials). Same in cuda_g4.rs (at_chunk*).
+__device__ __forceinline__ int at_chunk_start(int c) { return c < 16 ? c * 64 : 1024 + (c - 16) * 128; }
+#define LOG2E 1.4426950408889634f
+__device__ __forceinline__ float shfl_idx(float v, int src) {
+    float r;
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(src));
+    return r;
+}
+// SM = 1: K / V tiles converted to f32 once per block in shared memory (prompt batches); SM = 0: every warp reads
+// them itself (decode: one tile of rows, fewer barriers). Both do the same arithmetic in the same order.
+template <int D, int SM, int BKT>
+__device__ __forceinline__ void attn_t(const float* __restrict__ q, const u16* __restrict__ kc,
+                                       const u16* __restrict__ vc, int nh, int nkv, int qpos0, int window,
+                                       float scale, int ntok, int tile0, int c0, int direct, float* __restrict__ out,
+                                       float* __restrict__ po, float2* __restrict__ pml, float* __restrict__ kvs) {
+    // softmax tile BK keys; SM: staged through shared memory (kvs, 32 KB: fits any sm_61+) HB keys at a time, as f32
+    constexpr int R = 16, RW = 2, NV = D / 128, BK = BKT, HB = SM ? (8192 / D < BK ? 8192 / D : BK) : BK, NH = BK / HB;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int G = nh / nkv, kvh = blockIdx.x % nkv, tile = tile0 + blockIdx.x / nkv;
+    const int kvd = nkv * D, rows_all = ntok * G, gr0 = tile * R;
+    const int t_first = gr0 / G, t_last = min(ntok - 1, (gr0 + R - 1) / G);
+    const int hi = qpos0 + t_last + 1;
+    const int lo = window > 0 ? max(0, qpos0 + t_first + 1 - window) : 0;
+    const int cs = at_chunk_start(c0 + blockIdx.y);
+    const int kb0 = max(cs, lo & ~31), ke = min(at_chunk_start(c0 + blockIdx.y + 1), hi);
+    const int Rg = gridDim.x / nkv * R, rl0 = (tile - tile0) * R;
+    if (kb0 >= ke) {
+        if (tid < R) pml[((size_t)blockIdx.y * nkv + kvh) * Rg + rl0 + tid] = make_float2(NEG_INF, 0.f);
+        return;
+    }
+    int qp[RW], rlo[RW];
+    float qv[RW][4 * NV], acc[RW][4 * NV], m[RW], l[RW];
+    int wmin = 0x7fffffff, wmax = -1;  // key range of the warp's rows
+#pragma unroll
+    for (int i = 0; i < RW; i++) {
+        const int g = gr0 + warp * RW + i;
+        const bool on = g < rows_all;
+        qp[i] = on ? qpos0 + g / G : -1;
+        rlo[i] = window > 0 ? qp[i] + 1 - window : 0;
+        if (on) {
+            wmin = min(wmin, max(rlo[i], 0));
+            wmax = max(wmax, qp[i]);
+        }
+        const float* qr = q + ((size_t)(on ? g / G : 0) * nh + kvh * G + (on ? g % G : 0)) * D;
+#pragma unroll
+        for (int j = 0; j < NV; j++) {
+            float4 x = on ? *(const float4*)(qr + 128 * j + 4 * lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+            qv[i][4 * j] = x.x;
+            qv[i][4 * j + 1] = x.y;
+            qv[i][4 * j + 2] = x.z;
+            qv[i][4 * j + 3] = x.w;
+        }
+#pragma unroll
+        for (int z = 0; z < 4 * NV; z++) acc[i][z] = 0.f;
+        m[i] = NEG_INF;
+        l[i] = 0.f;
+    }
+    const float sl = scale * LOG2E;
+    auto load = [&](const u16* src, int kb) {  // HB rows of the head into kvs, f32
+        if (SM)
+        for (int c = tid; c < HB * D / 4; c += 256) {
+            const int k = c / (D / 4), d = (c % (D / 4)) * 4;
+            *(float4*)(kvs + k * D + d) = ld_kv4(src + (size_t)min(kb + k, hi - 1) * kvd + (size_t)kvh * D + d);
+        }
+    };
+    for (int kb = kb0; kb < ke; kb += BK) {
+        const bool act = kb <= wmax && kb + BK > wmin;  // some key of the tile visible to this warp's rows
+        float ep[RW];
+        float part[RW][BK];
+#pragma unroll
+        for (int hb = 0; hb < NH; hb++) {
+            load(kc, kb + hb * HB);
+            if (SM) __syncthreads();
+            if (act) {
+#pragma unroll
+                for (int k = hb * HB; k < (hb + 1) * HB; k++) {
+#pragma unroll
+                    for (int i = 0; i < RW; i++) part[i][k] = 0.f;
+#pragma unroll
+                    for (int j = 0; j < NV; j++) {
+                        const float4 kf = SM ? *(const float4*)(kvs + (k - hb * HB) * D + 128 * j + 4 * lane) : ld_kv4(kc + (size_t)min(kb + k, hi - 1) * kvd + (size_t)kvh * D + 128 * j + 4 * lane);
+#pragma unroll
+                        for (int i = 0; i < RW; i++)
+                            part[i][k] += qv[i][4 * j] * kf.x + qv[i][4 * j + 1] * kf.y + qv[i][4 * j + 2] * kf.z + qv[i][4 * j + 3] * kf.w;
+                    }
+                }
+            }
+            if (SM) __syncthreads();
+        }
+        if (act) {
+#pragma unroll
+            for (int i = 0; i < RW; i++) {
+                // reduce-scatter: afterwards lane L holds the full dot of key L % BK
+#pragma unroll
+                for (int h = BK / 2; h >= 1; h >>= 1) {
+                    const bool up = (lane & h) != 0;
+#pragma unroll
+                    for (int z = 0; z < h; z++) {
+                        const float send = up ? part[i][z] : part[i][z + h], keep = up ? part[i][z + h] : part[i][z];
+                        part[i][z] = keep + shfl_xor(send, h);
+                    }
+                }
+                if (BK == 16) part[i][0] += shfl_xor(part[i][0], 16);  // the two half-warps' dims
+                const int p = kb + (lane & (BK - 1));
+                const bool ok = p >= rlo[i] && p <= qp[i];
+                const float v = ok ? part[i][0] * sl : NEG_INF;
+                const float mn = fmaxf(m[i], warp_max(v));
+                const float a = mn == NEG_INF ? 1.f : exp2f(m[i] - mn);
+                const float e = ok ? exp2f(v - mn) : 0.f;
+                l[i] = l[i] * a + warp_sum(lane < BK ? e : 0.f);
+                m[i] = mn;
+                ep[i] = e;
+#pragma unroll
+                for (int z = 0; z < 4 * NV; z++) acc[i][z] *= a;
+            }
+        }
+#pragma unroll
+        for (int hb = 0; hb < NH; hb++) {
+        load(vc, kb + hb * HB);
+        if (SM) __syncthreads();
+        if (act) {
+#pragma unroll 4
+            for (int k = hb * HB; k < (hb + 1) * HB; k++) {
+                float pk[RW];
+#pragma unroll
+                for (int i = 0; i < RW; i++) pk[i] = shfl_idx(ep[i], k);
+#pragma unroll
+                for (int j = 0; j < NV; j++) {
+                    const float4 vf = SM ? *(const float4*)(kvs + (k - hb * HB) * D + 128 * j + 4 * lane) : ld_kv4(vc + (size_t)min(kb + k, hi - 1) * kvd + (size_t)kvh * D + 128 * j + 4 * lane);
+#pragma unroll
+                    for (int i = 0; i < RW; i++) {
+                        acc[i][4 * j] += pk[i] * vf.x;
+                        acc[i][4 * j + 1] += pk[i] * vf.y;
+                        acc[i][4 * j + 2] += pk[i] * vf.z;
+                        acc[i][4 * j + 3] += pk[i] * vf.w;
+                    }
+                }
+            }
+        }
+        if (SM) __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RW; i++) {
+        const int r = warp * RW + i, g = gr0 + r;
+        if (g >= rows_all) continue;
+        if (direct) {
+            float* dst = out + ((size_t)(g / G) * nh + kvh * G + g % G) * D + 4 * lane;
+#pragma unroll
+            for (int j = 0; j < NV; j++)
+                *(float4*)(dst + 128 * j) = make_float4(acc[i][4 * j] / l[i], acc[i][4 * j + 1] / l[i], acc[i][4 * j + 2] / l[i], acc[i][4 * j + 3] / l[i]);
+        } else {
+            const size_t pr = ((size_t)blockIdx.y * nkv + kvh) * Rg + rl0 + r;
+            float* dst = po + pr * D + 4 * lane;
+#pragma unroll
+            for (int j = 0; j < NV; j++) *(float4*)(dst + 128 * j) = make_float4(acc[i][4 * j], acc[i][4 * j + 1], acc[i][4 * j + 2], acc[i][4 * j + 3]);
+            if (lane == 0) pml[pr] = make_float2(m[i], l[i]);
+        }
+    }
+}
+#define ATTNT(name, D, SM)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) name(                                                        \
+        const float* q, const u16* kc, const u16* vc, int nh, int nkv, int qpos0, int window, float scale,         \
+        int ntok, int tile0, int c0, int direct, float* out, float* po, float2* pml) {                             \
+        __shared__ __align__(16) float kvs[SM ? 8192 : 4];                                                         \
+        /* tiles of 32 keys; hd 512 past position 1024 (long prompts): 16, fewer registers. By key position, */      \
+        /* so prompt and decode agree */                                                                            \
+        if (D >= 512 && at_chunk_start(c0 + blockIdx.y) >= 1024)                                                   \
+            attn_t<D, SM, 16>(q, kc, vc, nh, nkv, qpos0, window, scale, ntok, tile0, c0, direct, out, po, pml, kvs);\
+        else                                                                                                        \
+            attn_t<D, SM, 32>(q, kc, vc, nh, nkv, qpos0, window, scale, ntok, tile0, c0, direct, out, po, pml, kvs);               \
+    }
+ATTNT(g4_attn_t128, 128, 1)
+ATTNT(g4_attn_t256, 256, 1)
+ATTNT(g4_attn_t512, 512, 1)
+ATTNT(g4_attn_d128, 128, 0)
+ATTNT(g4_attn_d256, 256, 0)
+ATTNT(g4_attn_d512, 512, 0)
+
 // ------------------------------------------------------------------------------------------------------------
 // Tensor Core attention (sm_80+) on the fp16 KV cache: fp16 mma.sync m16n8k16 with f32 accumulation and an f32
 // streaming softmax (FlashAttention-2 scheme, as in llama.cpp's fattn-mma; written from scratch for this layout).

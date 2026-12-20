@@ -458,6 +458,63 @@ pub fn json_gbnf(schema: Option<&Json>) -> Result<String, String> {
     Ok(format!("root ::= {root}\n{}{JSON_RULES}", rules.concat()))
 }
 
+/// Indices of at least min(k, n) of the largest logits (all of them when ties straddle the cut): a two-level radix
+/// select on order-preserving keys of the float bits, two passes over the vocabulary.
+fn top_candidates(logits: &[f32], k: usize) -> Vec<u32> {
+    if logits.len() <= k {
+        return (0..logits.len() as u32).collect();
+    }
+    let key = |v: f32| {
+        let b = v.to_bits();
+        if b >> 31 == 1 { !b } else { b | 0x8000_0000 }
+    };
+    // bucket (from the top) holding the k-th largest key, and how many keys lie above it
+    let cut = |hist: &[u32]| {
+        let mut above = 0usize;
+        for bkt in (0..hist.len()).rev() {
+            if above + hist[bkt] as usize >= k {
+                return (bkt, above);
+            }
+            above += hist[bkt] as usize;
+        }
+        (0, above)
+    };
+    let mut h1 = vec![0u32; 2048];
+    for &v in logits {
+        h1[(key(v) >> 21) as usize] += 1;
+    }
+    let (b1, above1) = cut(&h1);
+    let k2 = k - above1;
+    let mut h2 = vec![0u32; 2048];
+    for &v in logits {
+        let kv = key(v);
+        if (kv >> 21) as usize == b1 {
+            h2[((kv >> 10) & 0x7ff) as usize] += 1;
+        }
+    }
+    let (b2, _) = {
+        let mut above = 0usize;
+        let mut r = (0usize, 0usize);
+        for bkt in (0..2048).rev() {
+            if above + h2[bkt] as usize >= k2 {
+                r = (bkt, above);
+                break;
+            }
+            above += h2[bkt] as usize;
+        }
+        r
+    };
+    let mut out = Vec::with_capacity(k + 64);
+    for (i, &v) in logits.iter().enumerate() {
+        let kv = key(v);
+        let hb = (kv >> 21) as usize;
+        if hb > b1 || (hb == b1 && ((kv >> 10) & 0x7ff) as usize >= b2) {
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
 // --------------------------------------------------------------------------------------------- generation
 /// Keeps the reply inside a grammar. With thinking on, the reasoning block comes first and is not constrained.
 pub struct Constraint<'a> {
@@ -495,6 +552,11 @@ impl<'a> Constraint<'a> {
 
     /// None = unconstrained; else the logits with everything but the best allowed tokens removed, and the best one.
     pub fn mask(&self, logits: &[f32]) -> Option<(Vec<f32>, u32)> {
+        self.mask_n(logits, 64)
+    }
+
+    /// `mask` keeping the best `need` (<= 64) allowed tokens: 1 is enough for greedy decoding without penalties
+    pub fn mask_n(&self, logits: &[f32], need: usize) -> Option<(Vec<f32>, u32)> {
         if self.phase == Phase::Thinking {
             return None;
         }
@@ -504,28 +566,48 @@ impl<'a> Constraint<'a> {
             out[t as usize] = 0.0;
             return Some((out, t));
         }
-        let by_logit = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]);
-        let mut order: Vec<u32> = (0..logits.len() as u32).collect();
-        // usually the allowed tokens are near the top: look there first, sort everything only when needed
-        let head = 2048.min(order.len());
-        if head < order.len() {
-            order.select_nth_unstable_by(head, by_logit);
-        }
-        order[..head].sort_unstable_by(by_logit);
+        let by_logit = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b));
+        // usually the allowed tokens are near the top: look there first (the ~2048 largest logits, found by a radix
+        // select on the float bits, no sort of the whole vocabulary), sort everything only when needed
+        let mut order = top_candidates(logits, 2048);
+        order.sort_unstable_by(by_logit);
+        order.truncate(2048);
+        let head = order.len();
+        // a token whose first byte the grammar rejects cannot fit (rejection is final): decided once per byte
+        let mut first: [u8; 256] = [2; 256]; // 2 = unknown, 1 = may fit, 0 = rejected
+        let mut fits = |t: u32| -> bool {
+            if !self.eos.contains(&t) {
+                let b = (self.bytes)(t);
+                if b.is_empty() {
+                    return false;
+                }
+                let f = &mut first[b[0] as usize];
+                if *f == 2 {
+                    *f = self.grammar.advance(&self.state, &b[..1]).is_some() as u8;
+                }
+                if *f == 0 {
+                    return false;
+                }
+            }
+            self.allowed(t)
+        };
         let (mut found, mut best) = (0, None);
-        for i in 0..order.len() {
+        for i in 0..logits.len() {
             if i == head {
                 if found > 0 {
                     break;
                 }
-                order[head..].sort_unstable_by(by_logit);
+                let seen: std::collections::HashSet<u32> = order.iter().copied().collect();
+                let mut rest: Vec<u32> = (0..logits.len() as u32).filter(|t| !seen.contains(t)).collect();
+                rest.sort_unstable_by(by_logit);
+                order.extend(rest);
             }
             let t = order[i];
-            if self.allowed(t) {
+            if fits(t) {
                 out[t as usize] = logits[t as usize];
                 best = best.or(Some(t));
                 found += 1;
-                if found == 64 {
+                if found == need.clamp(1, 64) {
                     break;
                 }
             }

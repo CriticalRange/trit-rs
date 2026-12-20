@@ -111,6 +111,12 @@ const PLE_DEV: usize = 8;
 
 /// keys per chunk of the Tensor Core attention (g4.cu FA_KC): fixed, so results do not depend on the batch
 const FA_KC: usize = 512;
+/// chunk of key position p in the CUDA-core attention (g4.cu at_chunk_start): 64 keys up to 1024, then 128
+fn at_chunk(p: usize) -> usize {
+    if p < 1024 { p / 64 } else { 16 + (p - 1024) / 128 }
+}
+/// tokens per block of qat_bmv (qat.cu)
+const QAT_BMV_T: usize = 16;
 /// keys per shared-memory tile (g4.cu FA_BK)
 const FA_BK: usize = 32;
 
@@ -132,23 +138,31 @@ fn attend(g: &Cuda, q: &CudaSlice<f32>, k: &CudaSlice<u16>, v: &CudaSlice<u16>, 
         _ => None,
     };
     let (nhi, nkvi, qp0, win, scale, nr) = (nh as i32, nkv as i32, qpos0 as i32, window as i32, 1.0f32, rows as i32);
-    let Some(di) = di.filter(|_| g.tensor_cores && nh % nkv == 0 && smem <= g.smem_optin) else {
+    let tc = g.tensor_cores && smem <= g.smem_optin;
+    let Some(di) = di.filter(|_| nh % nkv == 0) else {
         let (hdi, split) = (hd as i32, ATTN_SPLIT as i32);
         let mut b = g.stream.launch_builder(&g.k.attn_h);
         b.arg(q).arg(k).arg(v).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&qp0).arg(&win).arg(&scale).arg(&nr).arg(&split).arg(out);
         return unsafe { b.launch(cfg((rows * nh * ATTN_SPLIT).div_ceil(8), 256)) }.map(|_| ()).map_err(e);
     };
-    let f = &g.k.fattn[di + 3 * (mt - 1) + 6 * p2 as usize];
+    // without Tensor Cores: g4_attn_t, the same tiles (16 rows) and chunks, 256 threads, no shared memory
+    let (f, r, threads, smem) = if tc { (&g.k.fattn[di + 3 * (mt - 1) + 6 * p2 as usize], r, 128 * mt, smem) } else { (&g.k.attn_t[di + 3 * (rows * gq <= 16) as usize], 16, 256, 0) };
     let ntiles = (rows * gq).div_ceil(r);
+    let chunk = |p: usize| if tc { p / FA_KC } else { at_chunk(p) };
     // chunks seen by the tokens first..=last
     let span = |first: usize, last: usize| {
         let lo = if window > 0 { (qpos0 + first + 1).saturating_sub(window) } else { 0 };
-        let c0 = (lo & !(FA_BK - 1)) / FA_KC;
-        (c0, (qpos0 + last) / FA_KC + 1 - c0)
+        let c0 = chunk(lo & !(FA_BK - 1));
+        (c0, chunk(qpos0 + last) + 1 - c0)
     };
     // one chunk: one launch writes the result; else enough tiles per launch to fill the GPU a few times over, and
     // their partials in the scratch
-    let tg = if span(0, rows - 1).1 == 1 { ntiles } else { (8 * g.sms.max(1) as usize).div_ceil(span(0, rows - 1).1 * nkv).clamp(1, ntiles) };
+    let nch_all = span(0, rows - 1).1;
+    let mut tg = if nch_all == 1 { ntiles } else { (8 * g.sms.max(1) as usize).div_ceil(nch_all * nkv).clamp(1, ntiles) };
+    if !tc && nch_all > 1 {
+        // (short chunks: also as many tiles as about 32 MB of partials allow, for fewer launches)
+        tg = tg.max(((32usize << 20) / (nch_all * nkv * r * (hd + 2) * 4)).clamp(1, ntiles));
+    }
     for t0 in (0..ntiles).step_by(tg) {
         let nt = tg.min(ntiles - t0);
         let (c0, nch) = span(t0 * r / gq, (rows - 1).min(((t0 + nt) * r - 1) / gq));
@@ -164,7 +178,7 @@ fn attend(g: &Cuda, q: &CudaSlice<f32>, k: &CudaSlice<u16>, v: &CudaSlice<u16>, 
         let (t0i, c0i, di) = (t0 as i32, c0 as i32, direct as i32);
         let mut b = g.stream.launch_builder(f);
         b.arg(q).arg(k).arg(v).arg(&nhi).arg(&nkvi).arg(&qp0).arg(&win).arg(&scale).arg(&nr).arg(&t0i).arg(&c0i).arg(&di).arg(&mut *out).arg(&mut *fa_o).arg(&mut *fa_ml);
-        let lc = LaunchConfig { grid_dim: ((nkv * nt) as u32, nch as u32, 1), block_dim: (128 * mt as u32, 1, 1), shared_mem_bytes: smem as u32 };
+        let lc = LaunchConfig { grid_dim: ((nkv * nt) as u32, nch as u32, 1), block_dim: (threads as u32, 1, 1), shared_mem_bytes: smem as u32 };
         unsafe { b.launch(lc) }.map_err(e)?;
         if !direct {
             let (nchi, hdi, rg, gr0) = (nch as i32, hd as i32, (nt * r) as i32, (t0 * r) as i32);
@@ -262,17 +276,19 @@ impl CudaEngine {
                     let nt = n as i32;
                     // tokens per block 8, 16, 32 or 64: each block reads the weights once for its tokens
                     let nti = [8, 16, 32].iter().filter(|&&c| n > c).count();
-                    let kern = if mma { &g.k.qat_mma[bi + 3 * nti] } else { &g.k.qat_mv[bi] };
+                    // no Tensor Cores, several tokens: dp4a with each weight read once per 8 tokens (same integers)
+                    let bmv = !mma && n > 1;
+                    let kern = if mma { &g.k.qat_mma[bi + 3 * nti] } else if bmv { &g.k.qat_bmv[bi] } else { &g.k.qat_mv[bi] };
                     // 64+ tokens: the tiled GEMM (same integers), when its 64 x 64 tiles fill the GPU at least twice
                     let tiled = mma && n >= 64 && m.cols % 64 == 0 && p.rows.div_ceil(64) * n.div_ceil(64) >= 2 * g.sms.max(1) as usize;
                     let kern = if tiled { &g.k.qat_gemm[bi] } else { kern };
                     let mut b = g.stream.launch_builder(kern);
                     b.arg(&m.w).arg(&m.scale).arg(&rows).arg(&cols).arg(&*xq).arg(&s_in).arg(&s_out);
-                    if mma {
+                    if mma || bmv {
                         b.arg(&nt);
                     }
                     b.arg(out);
-                    let grid = if tiled { (p.rows.div_ceil(64), n.div_ceil(64)) } else if mma { (p.rows.div_ceil(32), n.div_ceil(8 << nti)) } else { (p.rows.div_ceil(32), n) };
+                    let grid = if tiled { (p.rows.div_ceil(64), n.div_ceil(64)) } else if mma { (p.rows.div_ceil(32), n.div_ceil(8 << nti)) } else if bmv { (p.rows.div_ceil(32), n.div_ceil(QAT_BMV_T)) } else { (p.rows.div_ceil(32), n) };
                     let lc = LaunchConfig { grid_dim: (grid.0 as u32, grid.1 as u32, 1), block_dim: (if mma { 128 } else { 256 }, 1, 1), shared_mem_bytes: 0 };
                     unsafe { b.launch(lc) }.map_err(e)?;
                 }
