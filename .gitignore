@@ -2,3 +2,6 @@
 /nvrtc/
 /models/
 *.trit
+/converter/downloads/
+__pycache__/
+*.data.tmp

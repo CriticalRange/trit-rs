@@ -12,7 +12,8 @@ forcing them on that card, and a GTX 1650 user reported that the underlying fix 
 ## Quick start (Windows)
 
 You need: Windows 10/11 (64-bit), an NVIDIA GPU with a recent driver (without one it runs on the CPU, much slower),
-and the model file `gemma-4-e2b-qat-mobile.trit` (about 2 GB; get it from whoever shared this project with you).
+and the model file `gemma-4-e2b-qat-mobile.trit` (about 2 GB): get it from whoever shared this project with you, or
+[make it yourself](#make-the-model-file-yourself) from Google's official download.
 
 1. **Get the project:** green **Code** button on GitHub, then **Download ZIP**, and unzip it.
 2. **Double-click `setup.bat`.** It checks for Rust and the Microsoft C++ Build Tools and tells you what to install if
@@ -71,6 +72,22 @@ memory when loaded, with room for roughly 16,000 tokens of context on a 4 GB car
 The weights are Google's official **quantization-aware trained "mobile" Gemma 4 E2B** (a mix of 2-bit, 4-bit and
 8-bit numbers instead of 16-bit), repacked without changing them into the `.trit` format. Despite the project's name,
 this file is **not ternary (1.58-bit)**: our own ternary conversions lost too much quality.
+
+## Make the model file yourself
+
+The `.trit` file can be rebuilt from Google's official "mobile" Gemma 4 download. You need
+[Python](https://www.python.org/downloads/) 3.9 or newer (NumPy is installed if missing). No GPU is needed.
+
+```powershell
+.\convert.bat e2b
+```
+
+(or `e4b`; on other systems: `python converter/convert.py e2b`). It downloads the model from Hugging Face (E2B 2.5 GB,
+E4B 3.6 GB; the download resumes if interrupted), writes `models/gemma-4-e2b-qat-mobile.trit` and compares every value
+with the source. It takes a few minutes, mostly the download. You need about twice the model's size in free disk space;
+`converter/downloads` can be deleted afterwards.
+
+The converter repacks Google's already quantized weights without changing them. It does not quantize other models.
 
 ## API server (for other apps)
 

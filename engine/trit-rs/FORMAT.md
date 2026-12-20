@@ -1,3 +1,6 @@
+> Note: files for this repository are made by `converter/convert.py` ("QAT tensors" below). Other tensor types and
+> the exporter scripts mentioned in this document belong to the author's ternary experiments, which are not included.
+
 # `.trit` model file (version 1: qwen3, version 2: gemma4)
 
 Written by `converter/pipeline/export_trit.py`, read by `trit::loader::load_trit` (Rust) and

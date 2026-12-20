@@ -3,8 +3,10 @@
 Windows only (tested on Windows 11 with an NVIDIA RTX 3050 Laptop 4 GB). Run everything from the project root in PowerShell.
 
 ## Before you start
-- **The model is not in this repository.** Ask the user where `gemma-4-e2b-qat-mobile.trit` (about 2 GB) is, or to get it
-  from whoever shared the project. Do not substitute another model or download one without asking.
+- **The model is not in this repository.** Ask the user whether they already have `gemma-4-e2b-qat-mobile.trit`
+  (about 2 GB). If not, offer to make it: `python converter/convert.py e2b` downloads 2.5 GB from Google's
+  Hugging Face page and writes it to `models/` (non-interactive; needs Python and NumPy). Ask before downloading.
+  Do not substitute another model.
 - **Ask the user before installing anything** (Rust, Microsoft C++ Build Tools: several GB). `setup.ps1` prints the exact
   `winget` commands when they are missing and stops.
 - `setup.ps1` downloads NVIDIA's runtime compiler (NVRTC, about 80 MB) from pypi.org into `nvrtc/`. Tell the user.
